@@ -313,6 +313,20 @@ def extract_text(html_text: str) -> str:
 
 async def fetch_text(url: str, *, check_address: bool = True) -> tuple[str, str]:
     """Return (final_url, text). Redirects are followed manually and re-checked."""
+    final, body, ctype = await fetch_raw(url, check_address=check_address)
+    if "html" in ctype or "xml" in ctype:
+        body = extract_text(body)
+    return final, body
+
+
+async def fetch_page(url: str) -> tuple[str, str]:
+    """(final_url, raw HTML or text) — for monitors that apply their own CSS selector."""
+    final, body, _ = await fetch_raw(url)
+    return final, body
+
+
+async def fetch_raw(url: str, *, check_address: bool = True) -> tuple[str, str, str]:
+    """(final_url, decoded body, content type); SSRF-checked on every redirect hop."""
     async with _client() as c:
         current = url
         for _ in range(_MAX_REDIRECTS + 1):
@@ -326,7 +340,7 @@ async def fetch_text(url: str, *, check_address: bool = True) -> tuple[str, str]
                     continue
                 resp.raise_for_status()
                 ctype = resp.headers.get("content-type", "")
-                if not any(t in ctype for t in ("text/", "html", "xml", "json")):
+                if not any(t in ctype for t in ("text/", "html", "xml", "json", "javascript")):
                     raise ValueError(f"Неподдерживаемый тип содержимого: {ctype or 'unknown'}")
                 body = b""
                 async for chunk in resp.aiter_bytes():
@@ -334,9 +348,7 @@ async def fetch_text(url: str, *, check_address: bool = True) -> tuple[str, str]
                     if len(body) > _MAX_DOWNLOAD:
                         break
                 text = body.decode(resp.encoding or "utf-8", errors="replace")
-                if "html" in ctype or "xml" in ctype:
-                    text = extract_text(text)
-                return current, text
+                return current, text, ctype
         raise ValueError("Слишком много перенаправлений")
 
 

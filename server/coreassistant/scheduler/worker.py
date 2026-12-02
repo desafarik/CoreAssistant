@@ -20,7 +20,7 @@ Handler = Callable[[dict], Awaitable[dict | None]]
 
 # schedule.kind -> job kind
 SCHEDULE_JOB = {"reminder": "reminder", "automation": "automation", "digest": "digest",
-                "memory.maintenance": "memory.maintenance"}
+                "memory.maintenance": "memory.maintenance", "monitor": "monitor"}
 
 
 class Worker:

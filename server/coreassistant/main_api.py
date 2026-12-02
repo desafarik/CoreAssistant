@@ -18,6 +18,7 @@ from coreassistant.api.rest import (
     health,
     mcp_admin,
     memory,
+    monitors,
     research,
     runs,
     tasks,
@@ -55,6 +56,7 @@ def create_app(settings: Settings | None = None, *, gateway: Gateway | None = No
     app.include_router(files.router)
     app.include_router(voice.router)
     app.include_router(google.router)
+    app.include_router(monitors.router)
     app.include_router(session.router)
     app.include_router(ui.router)
     return app

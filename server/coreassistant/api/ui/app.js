@@ -18,6 +18,7 @@ const TOOL_NAMES = {
   "research.start": "Исследование",
   "mail.search": "Почта: поиск", "mail.read": "Почта: письмо", "mail.draft": "Почта: черновик",
   "mail.send": "Почта: отправить письмо",
+  "monitors.create": "Создать слежение", "monitors.list": "Список слежений", "monitors.delete": "Удалить слежение",
 };
 const toolName = (id) => TOOL_NAMES[id] || (id?.startsWith("mcp.") ? `MCP · ${id.split(".").slice(1).join(" › ")}` : id);
 const TOOL_STATUS = {
@@ -281,6 +282,7 @@ const VIEWS = {
   notifications: { title: "Уведомления", load: () => loadNotifications() },
   research: { title: "Исследования", load: () => loadResearch() },
   automations: { title: "Автоматизации", admin: true, load: () => loadAutomations() },
+  monitors: { title: "Слежение", admin: true, load: () => loadMonitors() },
   usage: { title: "Мои расходы", load: () => loadUsage() },
   mcp: { title: "Расширения (MCP)", admin: true, load: () => loadMcp() },
   audit: { title: "Журнал действий", admin: true, load: () => { S.auditBefore = null; loadAudit(); } },
@@ -1910,6 +1912,95 @@ function onNotification(d) {
   } catch { /* not supported */ }
 }
 
+// ---------------------------------------------------------------- monitors (admin)
+const MON_STATUS = { new: ["ждёт первой проверки", "info"], baseline: ["запомнено исходное", "info"], unchanged: ["без изменений", ""],
+  changed: ["изменилось", "warn"], notified: ["сообщено", "ok"], error: ["ошибка", "err"] };
+
+function monitorForm(m, onSaved) {
+  const kind = el("select", { class: "input", disabled: !!m }, [["page", "веб-страница"], ["mail", "новые письма (Gmail)"]]
+    .map(([v, l]) => el("option", { value: v, selected: v === (m?.kind || "page") }, l)));
+  const title = el("input", { value: m?.title || "", maxlength: 200, placeholder: "Например: Матрас Lonax — цена" });
+  const url = el("input", { value: m?.config?.url || "", placeholder: "https://…" });
+  const condition = el("input", { value: m?.config?.condition || "", maxlength: 500, placeholder: "Например: цена ниже 10 000 ₽ (пусто — любое изменение)" });
+  const selector = el("input", { value: m?.config?.selector || "", placeholder: "необязательно, например .product-price" });
+  const query = el("input", { value: m?.config?.query || "", placeholder: "Например: from:hr@chelny-holod.ru или Челны-Холод" });
+  const interval = el("input", { type: "number", min: 15, step: 15, value: m?.interval_min || 60 });
+  const full = (n) => { n.classList.add("full"); return n; };
+  const pageBox = el("div", { class: "form full" }, full(field("Адрес страницы", url)),
+    full(field("Условие", condition, "Словами. Проверяет модель — только когда страница изменилась. Без условия придут изменившиеся строки.")),
+    full(field("CSS-селектор блока", selector, "Если страница «шумная» (реклама, время), укажите блок с нужным текстом — меньше ложных изменений.")));
+  const mailBox = el("div", { class: "form full" }, full(field("Запрос Gmail", query, "Как в поиске Gmail. Модель не нужна: приходит список новых писем.")));
+  const render = () => { pageBox.hidden = kind.value !== "page"; mailBox.hidden = kind.value !== "mail"; };
+  kind.addEventListener("change", render);
+  render();
+  const save = async () => {
+    const config = kind.value === "page"
+      ? { url: url.value.trim(), condition: condition.value.trim(), selector: selector.value.trim() }
+      : { query: query.value.trim() };
+    const body = { title: title.value.trim(), config, interval_min: Number(interval.value) };
+    try {
+      if (m) await api(`/api/v1/admin/monitors/${m.id}`, { method: "PATCH", body: JSON.stringify(body) });
+      else await post("/api/v1/admin/monitors", { ...body, kind: kind.value });
+      toast(m ? "Сохранено" : "Слежение создано — первая проверка запоминает исходное состояние");
+      onSaved();
+    } catch (e) { toast(e.message, true); }
+  };
+  return el("div", { class: "form" }, field("Что отслеживать", kind), field("Проверять каждые, мин", interval, "не чаще раза в 15 минут"),
+    full(field("Название", title)), pageBox, mailBox,
+    el("div", { class: "row full" }, el("span", { class: "spacer" }), el("button", { class: "primary", onclick: save }, m ? "Сохранить" : "Создать")));
+}
+
+function editMonitor(m) {
+  $("drawer-body").replaceChildren(el("h3", {}, "Слежение"), monitorForm(m, () => { $("drawer").hidden = true; loadMonitors(); }));
+  $("drawer").hidden = false;
+}
+
+async function loadMonitors() {
+  topActionOnce("Обновить", loadMonitors);
+  const items = await api("/api/v1/admin/monitors");
+  const cards = items.map((m) => {
+    const [st, cls] = MON_STATUS[m.last_status] || [m.last_status, ""];
+    const target = m.kind === "page" ? el("a", { href: m.config.url, target: "_blank", rel: "noopener noreferrer" }, m.config.url) : el("code", {}, m.config.query);
+    return el("div", { class: "approval" },
+      el("div", { class: "row" }, el("strong", {}, m.title), pill(m.kind === "page" ? "страница" : "почта", "info"), pill(st, cls),
+        m.met === true ? pill("условие выполнено", "ok") : null, el("span", { class: "spacer" }),
+        el("label", { class: "switch" }, el("input", { type: "checkbox", checked: m.enabled, onchange: async (e) => {
+          try { await api(`/api/v1/admin/monitors/${m.id}`, { method: "PATCH", body: JSON.stringify({ enabled: e.target.checked }) }); loadMonitors(); }
+          catch (err) { toast(err.message, true); }
+        } }), "включено")),
+      el("div", { class: "small" }, target),
+      m.config.condition ? el("div", { class: "small" }, `Условие: ${m.config.condition}`) : null,
+      m.message ? el("div", { class: "small" }, `Сейчас: ${m.message}${m.value ? ` (${m.value})` : ""}`) : null,
+      m.last_error ? el("div", { class: "small error" }, m.last_error) : null,
+      el("div", { class: "row small muted" },
+        el("span", {}, `каждые ${m.interval_min} мин`),
+        el("span", {}, `проверено: ${fmtDT(m.last_checked_at)}`),
+        el("span", {}, `изменилось: ${fmtDT(m.last_changed_at)}`),
+        el("span", {}, `следующая: ${m.enabled ? fmtDT(m.next_check_at) : "—"}`),
+        el("span", {}, `проверок ${m.checks}, вызовов модели ${m.llm_calls}`)),
+      m.preview ? el("details", { class: "small" }, el("summary", {}, "что сейчас видно"), el("pre", {}, m.preview)) : null,
+      el("div", { class: "row" }, el("span", { class: "spacer" }),
+        el("button", { class: "ghost small", onclick: () => editMonitor(m) }, "изменить"),
+        el("button", { class: "ghost small", onclick: async () => {
+          if (!confirm(`Удалить слежение «${m.title}»?`)) return;
+          await api(`/api/v1/admin/monitors/${m.id}`, { method: "DELETE" }); toast("Удалено"); loadMonitors();
+        } }, "удалить"),
+        el("button", { class: "small", onclick: async (e) => {
+          e.target.disabled = true;
+          try {
+            const r = await post(`/api/v1/admin/monitors/${m.id}/check`);
+            const res = r.result || {};
+            toast(res.status === "error" ? `Ошибка: ${res.error}` : `Проверено: ${(MON_STATUS[res.status] || [res.status])[0]}${res.notified ? " — уведомление отправлено" : ""}`, res.status === "error");
+            loadMonitors();
+          } catch (err) { toast(err.message, true); e.target.disabled = false; }
+        } }, "Проверить сейчас")));
+  });
+  $("monitors").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Новое слежение"), monitorForm(null, loadMonitors),
+      el("p", { class: "muted small" }, "Проще словами в чате: «сообщи, когда матрас Lonax Extra Hard подешевеет до 10 000 ₽» или «напиши, если ответят из Челны-Холод». Проверяет код; модель зовётся только при изменении страницы и только если задано условие.")),
+    ...(cards.length ? cards : [el("div", { class: "card muted" }, "Слежений пока нет.")]));
+}
+
 // ---------------------------------------------------------------- automations (admin)
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 const NOTIFY = { always: "всегда присылать результат", on_change: "только если результат изменился", never: "не присылать (смотреть в чате)" };
@@ -1996,7 +2087,7 @@ async function loadAutomations() {
         try { await post(`/api/v1/admin/automations/${a.id}/run`); toast("Запущено — результат придёт уведомлением"); setTimeout(loadAutomations, 1500); }
         catch (e) { toast(e.message, true); }
       } }, "Запустить сейчас"))));
-  const JOB_KIND = { automation: "автоматизация", reminder: "напоминание", digest: "дайджест", "memory.extract": "разбор памяти", "memory.maintenance": "обслуживание памяти" };
+  const JOB_KIND = { monitor: "слежение", automation: "автоматизация", reminder: "напоминание", digest: "дайджест", "memory.extract": "разбор памяти", "memory.maintenance": "обслуживание памяти" };
   const jobRows = jobs.map((j) => {
     const [t, k] = JOB_STATUS[j.status] || [j.status, ""];
     return el("tr", {}, el("td", { class: "nowrap" }, fmtDT(j.created_at)), el("td", {}, JOB_KIND[j.kind] || j.kind),
