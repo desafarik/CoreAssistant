@@ -24,6 +24,8 @@ from coreassistant.config import Settings
 from coreassistant.db.engine import make_engine, make_sessionmaker
 from coreassistant.db.models import Base, MCPServer, Message
 from coreassistant.events.bus import EventBus
+from coreassistant.integrations.gmail import Gmail
+from coreassistant.integrations.google import Calendar, GoogleAccount
 from coreassistant.llm.gateway import Gateway
 from coreassistant.llm.setup import build_gateway
 from coreassistant.memory.context import MemoryContext
@@ -37,6 +39,8 @@ from coreassistant.scheduler.worker import Worker
 from coreassistant.tasks.automations import AutomationService, DigestService
 from coreassistant.tasks.service import TaskService
 from coreassistant.tools.builtin import (
+    calendar_tools,
+    mail_tools,
     memory_tools,
     register_all,
     research_tools,
@@ -83,6 +87,7 @@ class AppState:
     worker: Worker
     research: ResearchEngine
     voice: VoiceEngine
+    google: GoogleAccount
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -155,6 +160,12 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     secrets = SecretStore(sessions, key_file.resolve())
     config = ConfigService(settings, sessions, secrets)
     mcp = MCPManager(hub, secrets)
+    google = GoogleAccount(sessions, secrets, tz=tz)
+    calendar = Calendar(google)
+    gmail = Gmail(google)
+    for tool in calendar_tools.tools(calendar) + mail_tools.tools(gmail):
+        hub.register(tool)
+    digest.calendar, digest.gmail = calendar, gmail
     voice = VoiceEngine(settings.resolved_voice_dir(), ffmpeg=settings.ffmpeg,
                         threads=settings.voice_threads, asr_model=settings.voice_stt_model,
                         tts_model=settings.voice_tts_model, speed=settings.voice_speed,
@@ -167,9 +178,10 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                     paused_kinds=lambda: {"automation"} if runtime.kill_switch else set())
     state = AppState(settings, engine, sessions, bus, store, spend, gateway, hub, manager,
                      secrets, config, audit, approvals, mcp, memory, notifier, telegram, tasks,
-                     automations, digest, jobs, worker, research, voice)
+                     automations, digest, jobs, worker, research, voice, google)
     state._tz_ref = tz_ref
     await config.load()
+    await google.load()
     await config.apply(state)
     tz_ref["tz"] = config.current.timezone
 

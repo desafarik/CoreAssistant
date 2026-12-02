@@ -151,6 +151,30 @@ class DigestService:
         self.tasks = tasks
         self.tz = tz
         self.notifier = notifier
+        self.calendar = None  # integrations.google.Calendar, set by the composition root
+        self.gmail = None  # integrations.gmail.Gmail
+
+    async def calendar_lines(self) -> list[str]:
+        cal = self.calendar
+        if cal is None or not cal.account.has("calendar"):
+            return []
+        try:
+            return await cal.today_lines()
+        except Exception as e:  # noqa: BLE001 — the digest must go out anyway
+            return [f"(календарь недоступен: {str(e)[:120]})"]
+
+    async def mail_lines(self) -> list[str]:
+        gm = self.gmail
+        if gm is None or not gm.account.has("mail"):
+            return []
+        try:
+            total, lines = await gm.digest_lines()
+        except Exception as e:  # noqa: BLE001
+            return [f"(почта недоступна: {str(e)[:120]})"]
+        if not total:
+            return []
+        more = f" (показаны {len(lines)})" if total > len(lines) else ""
+        return [f"Непрочитанные письма за сутки: {total}{more}", *lines]
 
     async def build(self) -> tuple[str, str]:
         z = ZoneInfo(self.tz())
@@ -166,6 +190,11 @@ class DigestService:
             intents = await s.scalar(select(func.count(Intent.id))
                                      .where(Intent.status == "suggested"))
         lines = []
+        events = await self.calendar_lines()
+        if events:
+            lines.append("В календаре сегодня:")
+            lines += events[:15]
+        lines += await self.mail_lines()
         if overdue:
             lines.append("Просрочено:")
             lines += [f"• {t.title} (срок {aware(t.due_at).astimezone(z):%d.%m})"

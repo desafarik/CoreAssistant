@@ -63,6 +63,28 @@ class GrantSettings(BaseModel):
         return [x.strip() for x in v if x and x.strip()]
 
 
+def _seen(grants: dict) -> list[str]:
+    return sorted(f"{p}|{g['pattern']}" for p, gs in grants.items() for g in gs)
+
+
+def merge_new_grants(defaults: dict, stored: dict) -> dict:
+    """Stored overrides on top of defaults, plus default grants introduced since they were
+    saved (e.g. a new tool namespace)."""
+    out = {**defaults, **stored}
+    if "grants" not in stored:
+        return out
+    seen = set(stored.get("grants_seen") or _seen(stored["grants"]))
+    grants = {p: list(gs) for p, gs in stored["grants"].items()}
+    for principal, gs in defaults["grants"].items():
+        for g in gs:
+            key = f"{principal}|{g['pattern']}"
+            if key not in seen:
+                grants.setdefault(principal, []).append(g)
+                seen.add(key)
+    out["grants"], out["grants_seen"] = grants, sorted(seen)
+    return out
+
+
 class RuntimeConfig(BaseModel):
     llm_roles: dict[str, RoleSettings]
     data_collection: Literal["deny", "allow"] = "deny"
@@ -75,6 +97,9 @@ class RuntimeConfig(BaseModel):
     custom_instructions: str = Field("", max_length=4000)
     disabled_tools: list[str] = []
     grants: dict[str, list[GrantSettings]]
+    # "principal|pattern" of default grants already offered: a default added in a later
+    # version is merged in once; one the admin removed is not brought back.
+    grants_seen: list[str] = Field(default_factory=list)
     approval_timeout_s: int = Field(900, ge=30, le=86400)
     # "" = no embeddings: memory search is lexical only
     embedding_model: str = Field("nvidia/nemotron-3.5-embed-1b:free", max_length=200)
@@ -118,6 +143,7 @@ def defaults_from(settings: Settings) -> RuntimeConfig:
         grants={p: [GrantSettings(pattern=g.tool_pattern, max_auto_risk=int(g.max_auto_risk),
                                   paths=list(g.paths), domains=list(g.domains))
                     for g in gs] for p, gs in DEFAULT_GRANTS.items()},
+        grants_seen=[f"{p}|{g.tool_pattern}" for p, gs in DEFAULT_GRANTS.items() for g in gs],
         approval_timeout_s=settings.approval_timeout_s,
         embedding_model=settings.embedding_model,
         memory_enabled=settings.memory_enabled,
@@ -141,7 +167,7 @@ class ConfigService:
         if row:
             try:
                 self.current = RuntimeConfig.model_validate(
-                    {**self.defaults.model_dump(), **row.value})
+                    merge_new_grants(self.defaults.model_dump(), dict(row.value)))
                 self.updated_at = row.updated_at
             except ValueError:
                 self.current = self.defaults  # stored overrides became invalid: fall back

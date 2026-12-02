@@ -1,6 +1,6 @@
 """LLM usage recording and spend limits (UsageRecorder / BudgetGuard for the Gateway)."""
 
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -43,7 +43,7 @@ class SpendGuard:
     async def spent_since(self, since: datetime) -> float:
         async with self.sessions() as s:
             v = await s.scalar(select(func.coalesce(func.sum(LLMCall.cost_usd), 0.0))
-                               .where(LLMCall.created_at >= since))
+                               .where(LLMCall.created_at >= since.astimezone(UTC)))
         return float(v or 0.0)
 
     async def spent_by_run(self, run_id) -> float:
@@ -67,7 +67,7 @@ class SpendGuard:
                 select(LLMCall.role, LLMCall.model, func.count(LLMCall.id),
                        func.sum(LLMCall.prompt_tokens), func.sum(LLMCall.completion_tokens),
                        func.coalesce(func.sum(LLMCall.cost_usd), 0.0))
-                .where(LLMCall.created_at >= since)
+                .where(LLMCall.created_at >= since.astimezone(UTC))  # SQLite compares text
                 .group_by(LLMCall.role, LLMCall.model)
             )).all()
         items = [{"role": r[0], "model": r[1], "calls": r[2], "prompt_tokens": int(r[3] or 0),

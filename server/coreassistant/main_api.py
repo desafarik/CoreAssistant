@@ -14,6 +14,7 @@ from coreassistant.api.rest import (
     approvals,
     chats,
     files,
+    google,
     health,
     mcp_admin,
     memory,
@@ -53,6 +54,7 @@ def create_app(settings: Settings | None = None, *, gateway: Gateway | None = No
     app.include_router(research.router)
     app.include_router(files.router)
     app.include_router(voice.router)
+    app.include_router(google.router)
     app.include_router(session.router)
     app.include_router(ui.router)
     return app

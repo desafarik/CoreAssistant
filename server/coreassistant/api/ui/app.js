@@ -13,6 +13,11 @@ const TOOL_NAMES = {
   "memory.search": "Поиск в памяти", "memory.remember": "Запомнить", "memory.forget": "Забыть",
   "tasks.create": "Создать задачу", "tasks.list": "Список задач", "tasks.update": "Изменить задачу",
   "automations.create": "Создать автоматизацию", "automations.list": "Список автоматизаций",
+  "calendar.events": "Календарь: события", "calendar.create": "Календарь: новое событие",
+  "calendar.update": "Календарь: изменить событие", "calendar.delete": "Календарь: удалить событие",
+  "research.start": "Исследование",
+  "mail.search": "Почта: поиск", "mail.read": "Почта: письмо", "mail.draft": "Почта: черновик",
+  "mail.send": "Почта: отправить письмо",
 };
 const toolName = (id) => TOOL_NAMES[id] || (id?.startsWith("mcp.") ? `MCP · ${id.split(".").slice(1).join(" › ")}` : id);
 const TOOL_STATUS = {
@@ -1055,10 +1060,12 @@ async function loadSystem() {
         kv("Ждут решения", s.approvals_pending ? el("button", { class: "small", onclick: () => setView("inbox") }, `${s.approvals_pending} — открыть`) : "0"),
         kv("MCP", Object.keys(s.mcp).length ? Object.entries(s.mcp).map(([k, v]) => pill(`${k}: ${v}`, v === "connected" ? "ok" : v === "error" ? "err" : "")) : "не подключены")))),
     el("div", { id: "tg-slot" }),
+    el("div", { id: "google-slot" }),
     el("div", { class: "card" }, el("h3", {}, "Выполняются сейчас"),
       active.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Чат", "Начат", "Статус", ""].map((h) => el("th", {}, h)))), el("tbody", {}, active))
         : el("div", { class: "muted" }, "Ничего не выполняется.")));
   $("tg-slot").replaceWith(await telegramCard());
+  $("google-slot").replaceWith(await googleCard());
 }
 
 async function setKill(engaged) {
@@ -2055,6 +2062,86 @@ async function telegramCard() {
         await api("/api/v1/admin/telegram/token", { method: "DELETE" }); refresh();
       } }, "Удалить токен")),
     el("p", { class: "muted small" }, "В боте: просто пишите — это чат с ассистентом; /stop — стоп-кран; кнопки «Разрешить/Отклонить» — подтверждения действий."));
+  }
+  card.append(...parts);
+  return card;
+}
+
+// ---------------------------------------------------------------- Google (admin, in «Система»)
+async function googleCard() {
+  let s;
+  try { s = await api("/api/v1/admin/google"); } catch (e) { return el("div", { class: "card error" }, e.message); }
+  const card = el("div", { class: "card" });
+  const refresh = async () => card.replaceWith(await googleCard());
+  const redirect = `${location.origin}${s.redirect_path}`;
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  const head = el("div", { class: "card-head" }, el("h3", {}, "Google: календарь и почта"),
+    s.connected ? pill(`подключён${s.email ? ` · ${s.email}` : ""}`, "ok")
+      : s.configured ? pill("ключи есть, вход не выполнен", "warn") : pill("не настроен"));
+  const parts = [head];
+  if (!s.configured) {
+    const id = el("input", { placeholder: "Client ID — …apps.googleusercontent.com", autocomplete: "off" });
+    const secret = el("input", { type: "password", placeholder: "Client secret", autocomplete: "off" });
+    parts.push(
+      el("p", { class: "small" }, "Ассистент сможет смотреть ваше расписание, добавлять и переносить события (удаление — только с вашего подтверждения), искать и пересказывать письма, готовить черновики ответов (отправка — только с вашего подтверждения); утренний дайджест покажет встречи и непрочитанные письма. Нужен свой бесплатный OAuth-клиент Google:"),
+      el("ol", { class: "small steps" },
+        el("li", {}, "Откройте ", el("a", { href: "https://console.cloud.google.com/projectcreate", target: "_blank", rel: "noopener noreferrer" }, "Google Cloud Console"), " и создайте проект (любое имя)."),
+        el("li", {}, "APIs & Services → Library → ", el("a", { href: "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com", target: "_blank", rel: "noopener noreferrer" }, "Google Calendar API"), " → Enable; так же ", el("a", { href: "https://console.cloud.google.com/apis/library/gmail.googleapis.com", target: "_blank", rel: "noopener noreferrer" }, "Gmail API"), " → Enable."),
+        el("li", {}, "Google Auth Platform (OAuth consent screen) → Get started: имя приложения, ваш e-mail, Audience: External."),
+        el("li", {}, "Audience → Publish app (In production). Иначе («Testing») доступ будет слетать каждые 7 дней. Проверка Google не нужна — для себя достаточно."),
+        el("li", {}, "Clients → Create client → тип ", el("b", {}, "Desktop app"), ". Скопируйте Client ID и Client secret сюда.")),
+      el("div", { class: "form" }, field("Client ID", id), field("Client secret", secret, "хранится зашифрованным")),
+      el("div", { class: "row" }, el("button", { class: "primary", onclick: async () => {
+        try { await put("/api/v1/admin/google/client", { client_id: id.value.trim(), client_secret: secret.value.trim() }); toast("Ключи сохранены"); refresh(); }
+        catch (e) { toast(e.message, true); }
+      } }, "Сохранить")));
+  } else {
+    const f = s.features || {};
+    const missing = s.connected && (!f.calendar || !f.mail);
+    parts.push(el("div", { class: "kv" },
+      el("div", { class: "k" }, "Client ID"), el("div", { class: "small" }, el("code", {}, s.client_id || "—")),
+      s.connected ? [el("div", { class: "k" }, "Доступ"), el("div", {},
+        pill(f.calendar ? "календарь ✓" : "календарь — нет", f.calendar ? "ok" : "warn"), " ",
+        pill(f.mail ? "почта ✓" : "почта — нет", f.mail ? "ok" : "warn"))] : [],
+      s.connected_at ? [el("div", { class: "k" }, "Подключён"), el("div", {}, fmtDT(s.connected_at))] : [],
+      s.last_error ? [el("div", { class: "k" }, "Ошибка"), el("div", { class: "error small" }, s.last_error)] : []));
+    const out = el("div", { class: "small" });
+    const signIn = el("button", { class: s.connected ? "ghost small" : "primary", onclick: async () => {
+      try {
+        const r = await post("/api/v1/admin/google/auth-url");
+        window.open(r.url, "_blank", "noopener");
+        out.replaceChildren(el("div", { class: "secret-box" },
+          el("span", {}, "Войдите в Google в открывшейся вкладке и разрешите доступ к календарю. Если Google пишет «приложение не проверено» — это ваше собственное приложение: «Дополнительно» → «Перейти»."),
+          el("button", { class: "small", onclick: refresh }, "Готово")));
+      } catch (e) { toast(e.message, true); }
+    } }, s.connected ? "Войти заново" : "Войти в Google");
+    if (!local) {
+      signIn.disabled = true;
+      signIn.title = "Вход в Google работает только с этого компьютера: откройте панель по адресу http://127.0.0.1:8100/ui/";
+    }
+    if (missing) {
+      parts.push(el("p", { class: "small warn-text" }, "Часть доступа не выдана. Если нужна почта: включите Gmail API в Google Cloud (APIs & Services → Library → Gmail API → Enable), затем нажмите «Войти заново» и на экране Google отметьте все галочки."));
+    }
+    parts.push(out, el("div", { class: "row" }, signIn,
+      s.connected ? el("button", { class: "small", onclick: async () => {
+        try {
+          const r = await post("/api/v1/admin/google/test");
+          out.replaceChildren(el("div", {}, [r.events_7d != null ? `Календарь: событий на 7 дней — ${r.events_7d}.` : "", r.mail ? `Почта: ${r.mail}` : ""].filter(Boolean).join(" ")),
+            ...r.next.map((x) => el("div", { class: "muted" }, x)));
+        } catch (e) { toast(e.message, true); }
+      } }, "Проверить") : null,
+      el("span", { class: "spacer" }),
+      s.connected ? el("button", { class: "ghost small", onclick: async () => {
+        if (!confirm("Отключить Google? Доступ будет отозван, ассистент перестанет видеть календарь.")) return;
+        await api("/api/v1/admin/google/connection", { method: "DELETE" }); refresh();
+      } }, "Отключить") : null,
+      el("button", { class: "ghost small", onclick: async () => {
+        if (!confirm("Удалить ключи OAuth-клиента? Подключение тоже будет снято.")) return;
+        await api("/api/v1/admin/google/client", { method: "DELETE" }); refresh();
+      } }, "Удалить ключи")),
+    el("div", { class: "small" },
+      el("div", {}, "Адрес возврата:"), el("code", {}, redirect),
+      el("p", { class: "muted" }, "Для клиента типа «Desktop app» его регистрировать не нужно. Если Google пишет «Ошибка 400: redirect_uri_mismatch» — клиент создан как «Web application»: откройте его в Google Cloud → Clients и добавьте этот адрес в «Authorized redirect URIs» (точно так же, вместе с портом), сохраните и через минуту войдите снова. Открывайте панель всегда по одному адресу (127.0.0.1 и localhost для Google — разные).")));
   }
   card.append(...parts);
   return card;
