@@ -1,8 +1,9 @@
 """Run manager: accepts a user message, creates a Run and executes it in the background.
 
 The run lives on the server regardless of the client connection (docs/ARCHITECTURE.md,
-D.2.2). Stage 1 executes runs as asyncio tasks inside the api process; the worker
-process with a durable queue takes over at stage 4.
+D.2.2). Runs are asyncio tasks inside the api process. A run that was waiting for an
+approval when the server stopped is continued by ``resume_after_approval`` once the
+user decides.
 """
 
 import asyncio
@@ -12,9 +13,10 @@ from dataclasses import dataclass
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from coreassistant.agent.runtime import AgentRuntime, RunRequest
+from coreassistant.agent.approvals import Decision as Verdict
+from coreassistant.agent.runtime import AgentRuntime, Resume, RunRequest
 from coreassistant.agent.store import RunStore
-from coreassistant.db.models import Chat, Message, Run, utcnow
+from coreassistant.db.models import Approval, Chat, Message, Run, utcnow
 
 
 @dataclass(slots=True)
@@ -38,15 +40,47 @@ class RunManager:
         self.runtime = runtime
         self.tasks: dict[uuid.UUID, asyncio.Task] = {}
         self.on_run_done: list = []  # callbacks(chat_id) — e.g. memory extraction scheduling
+        self._closing = False
 
     async def recover(self) -> int:
-        """Runs left 'queued'/'running' by a previous process cannot continue in stage 1."""
+        """Runs left unfinished by a previous process cannot continue as such. One that
+        was waiting for an approval continues as a new run after the decision."""
         async with self.store.sessions.begin() as s:
             res = await s.execute(
                 update(Run).where(Run.status.in_(("queued", "running")))
                 .values(status="failed", error="Прерван перезапуском сервера",
                         finished_at=utcnow()))
-        return res.rowcount or 0
+            res2 = await s.execute(
+                update(Run).where(Run.status == "awaiting_approval")
+                .values(status="failed", finished_at=utcnow(),
+                        error="Прерван перезапуском сервера; после решения по подтверждению "
+                              "ход продолжится"))
+        return (res.rowcount or 0) + (res2.rowcount or 0)
+
+    async def resume_after_approval(self, row: Approval) -> uuid.UUID | None:
+        """ApprovalBroker.on_orphan: the user decided an approval whose run is gone."""
+        if self.runtime.kill_switch or row.chat_id is None:
+            return None
+        async with self.store.sessions() as s:
+            old = await s.get(Run, row.run_id)
+        if old is None or row.status not in ("approved", "rejected"):
+            return None
+        args = row.decided_args if row.status == "approved" else row.args
+        verdict = Verdict(row.status, dict(args or {}), row.comment)
+        run_id = uuid.uuid4()
+        async with self.store.sessions.begin() as s:
+            if await s.get(Chat, row.chat_id) is None:
+                return None
+            s.add(Run(id=run_id, chat_id=row.chat_id, principal=old.principal, status="queued",
+                      tainted=old.tainted,
+                      budget={"max_iterations": self.runtime.budget.max_iterations,
+                              "deadline_s": self.runtime.budget.deadline_s,
+                              "resumes": str(old.id)}))
+        req = RunRequest(run_id=run_id, chat_id=row.chat_id, principal=old.principal,
+                         tainted=old.tainted,
+                         resume=Resume(row.id, row.call_id, row.tool_id, verdict))
+        self._start(req)
+        return run_id
 
     async def submit(self, chat_id: uuid.UUID, text: str, client_msg_id: str | None,
                      principal: str = "secretary") -> Accepted:
@@ -80,13 +114,18 @@ class RunManager:
                                           .where(Message.client_msg_id == client_msg_id))
             return Accepted(existing.run_id, existing.id, duplicate=True)
 
-        task = asyncio.create_task(
-            self.runtime.execute(RunRequest(run_id=run_id, chat_id=chat_id, principal=principal)),
-            name=f"run-{run_id}")
+        self._start(RunRequest(run_id=run_id, chat_id=chat_id, principal=principal))
+        return Accepted(run_id, msg_id)
+
+    def _start(self, req: RunRequest) -> asyncio.Task:
+        run_id, chat_id = req.run_id, req.chat_id
+        task = asyncio.create_task(self.runtime.execute(req), name=f"run-{run_id}")
         self.tasks[run_id] = task
 
         def done(_t, rid=run_id, cid=chat_id):
             self.tasks.pop(rid, None)
+            if self._closing:  # no new background work while the server stops
+                return
             for cb in self.on_run_done:
                 try:
                     cb(cid)
@@ -94,7 +133,7 @@ class RunManager:
                     pass
 
         task.add_done_callback(done)
-        return Accepted(run_id, msg_id)
+        return task
 
     async def cancel(self, run_id: uuid.UUID) -> bool:
         task = self.tasks.get(run_id)
@@ -108,6 +147,9 @@ class RunManager:
         return True
 
     async def shutdown(self) -> None:
+        self._closing = True
+        if self.runtime.approvals is not None:
+            self.runtime.approvals.shutting_down = True
         for run_id in list(self.tasks):
             await self.cancel(run_id)
 

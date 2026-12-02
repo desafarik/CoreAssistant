@@ -58,6 +58,8 @@ class Chat(Base):
     title: Mapped[str] = mapped_column(String(300), default="Новый чат")
     kind: Mapped[str] = mapped_column(String(20), default="chat")  # chat | automation
     summary: Mapped[str] = mapped_column(Text, default="")
+    # created_at of the last message folded into ``summary`` (older ones leave the context)
+    summary_upto: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # created_at of the last message already processed by memory extraction
     memory_upto: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

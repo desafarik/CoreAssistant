@@ -1,6 +1,7 @@
 """Composition root: builds and holds the application services."""
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -16,10 +17,11 @@ from coreassistant.agent.context import ContextBuilder
 from coreassistant.agent.manager import RunManager
 from coreassistant.agent.runtime import AgentRuntime, RunBudget
 from coreassistant.agent.store import RunStore
+from coreassistant.agent.summary import ChatSummarizer
 from coreassistant.audit.log import AuditLog
 from coreassistant.config import Settings
 from coreassistant.db.engine import make_engine, make_sessionmaker
-from coreassistant.db.models import Base, MCPServer
+from coreassistant.db.models import Base, MCPServer, Message
 from coreassistant.events.bus import EventBus
 from coreassistant.llm.gateway import Gateway
 from coreassistant.llm.setup import build_gateway
@@ -116,7 +118,7 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     workspace.mkdir(parents=True, exist_ok=True)
     audit = AuditLog(sessions)
     approvals = ApprovalBroker(sessions, timeout_s=settings.approval_timeout_s)
-    await approvals.expire_all_pending()
+    await approvals.expire_overdue()
     runtime = AgentRuntime(
         gateway=gateway, hub=hub, policy=Policy(), store=store,
         context=ContextBuilder(sessions, tz=settings.timezone,
@@ -129,6 +131,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     runtime.context.memory = memory.context
     manager = RunManager(store, runtime)
     manager.on_run_done.append(memory.scheduler.notify)
+    summarizer = ChatSummarizer(sessions, gateway, runtime.context)
+    manager.on_run_done.append(summarizer.notify)
     automations.manager = manager
     await manager.recover()
 
@@ -156,6 +160,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     worker.register("reminder", lambda p: tasks.fire_reminder(p["target_id"]))
     worker.register("automation", lambda p: automations.run(p["target_id"]))
     worker.register("digest", digest.send)
+    summarizer.jobs, summarizer.worker = jobs, worker
+    worker.register("chat.summarize", summarizer.handle_job)
     await _ensure_system_schedules(state)
     await worker.start()
 
@@ -171,6 +177,21 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                                      {"text": "❌ Отклонить", "data": f"ap:{row.id}:n"}])
     approvals.listeners.append(approval_notice)
 
+    # An approval outlives a restart: deciding it continues the interrupted run
+    def schema_of(tool_id: str) -> dict | None:
+        spec = next((s for s in hub.specs() if s.id == tool_id), None)
+        return spec.input_schema if spec else None
+
+    async def continue_run(row) -> None:
+        run_id = await manager.resume_after_approval(row)
+        if run_id is None:
+            return
+        t = asyncio.create_task(_report_continuation(state, run_id, row))
+        _bg.add(t)
+        t.add_done_callback(_bg.discard)
+
+    approvals.schema_lookup, approvals.on_orphan = schema_of, continue_run
+
     async def engage_kill_switch() -> None:
         await config.update({"kill_switch": True}, None)
         await config.apply(state)
@@ -184,6 +205,24 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     await audit.write("system", "server_start", details={"version": __version__})
     asyncio.create_task(_connect_mcp(state))  # don't block start-up on slow servers
     return state
+
+
+_bg: set[asyncio.Task] = set()
+
+
+async def _report_continuation(state: "AppState", run_id, row) -> None:
+    """The user decided after a restart (maybe in Telegram): tell them how it ended."""
+    task = state.manager.tasks.get(run_id)
+    if task:
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(task)
+    async with state.sessions() as s:
+        reply = await s.scalar(select(Message.content).where(
+            Message.run_id == run_id, Message.role == "assistant"))
+    verb = "разрешено" if row.status == "approved" else "отклонено"
+    await state.notifier.send("approval", f"Ход продолжен: действие {verb}",
+                              (reply or "Ответа нет — подробности в чате.")[:3000],
+                              link=f"#chat/{row.chat_id}", data={"run_id": str(run_id)})
 
 
 async def _ensure_system_schedules(state: "AppState") -> None:

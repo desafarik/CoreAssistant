@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 
 from coreassistant.agent.approvals import ApprovalBroker
+from coreassistant.agent.approvals import Decision as Verdict
 from coreassistant.agent.context import ContextBuilder
 from coreassistant.agent.store import EventEmitter, RunStore
 from coreassistant.audit.log import AuditLog
@@ -40,11 +41,23 @@ class RunBudget:
 
 
 @dataclass(slots=True)
+class Resume:
+    """A run that died with the server while waiting for an approval; the user has
+    decided since. The continuation run replays that one call with the decision."""
+    approval_id: uuid.UUID
+    call_id: str
+    tool_id: str
+    verdict: Verdict  # approved (with the final args) | rejected
+
+
+@dataclass(slots=True)
 class RunRequest:
     run_id: uuid.UUID
     chat_id: uuid.UUID
     principal: str = "secretary"
     role: str = "chat"
+    tainted: bool = False  # inherited by a continuation run
+    resume: Resume | None = None
 
 
 class RepetitionGuard:
@@ -96,6 +109,7 @@ class AgentRuntime:
     async def execute(self, req: RunRequest) -> None:
         emitter = EventEmitter(self.store, req.run_id, req.chat_id)
         state = _RunState()
+        state.tainted = req.tainted
         await self.store.set_status(req.run_id, "running")
         await emitter.emit("run_started", {"principal": req.principal})
         try:
@@ -105,6 +119,13 @@ class AgentRuntime:
             status, error = "succeeded", None
         except asyncio.CancelledError:
             status, error = "cancelled", None
+            if (state.approval_id is not None and self.approvals is not None
+                    and self.approvals.shutting_down):
+                status, error = "failed", ("Прерван остановкой сервера; после решения по "
+                                           "подтверждению ход продолжится")
+            elif state.approval_id is not None and self.approvals is not None:
+                # stopped by the user before the wait began: nobody may continue it later
+                await asyncio.shield(self.approvals.finish(state.approval_id, "cancelled"))
         except KillSwitchEngaged:
             status, error = "cancelled", "Остановлено стоп-краном"
         except TimeoutError:
@@ -118,7 +139,7 @@ class AgentRuntime:
             await asyncio.shield(self._finish(req, emitter, state, status, error))
         finally:
             emitter.close()
-        if status == "cancelled":
+        if status == "cancelled" or state.awaiting_approval:
             raise asyncio.CancelledError
 
     async def _finish(self, req, emitter, state, status, error) -> None:
@@ -145,6 +166,8 @@ class AgentRuntime:
         tool_ctx = ToolContext(run_id=str(req.run_id), principal=req.principal,
                                chat_id=str(req.chat_id) if req.chat_id else None,
                                workspace=self.workspace)
+        if req.resume is not None:
+            await self._replay_decided_call(req, emitter, state, messages, tool_ctx)
 
         for iteration in range(self.budget.max_iterations):
             self._check_kill_switch()
@@ -168,6 +191,23 @@ class AgentRuntime:
         content, _ = await self._llm_step(req, emitter, state, messages, None, ctx,
                                           self.budget.max_iterations)
         state.final_text = content
+
+    async def _replay_decided_call(self, req, emitter, state, messages, tool_ctx) -> None:
+        r = req.resume
+        spec = next((s for s in self.hub.specs() if s.id == r.tool_id), None)
+        fn = spec.function_name if spec else r.tool_id.replace(".", "__")
+        args = r.verdict.args  # approved: final (maybe edited) args; rejected: the proposed ones
+        call = {"id": r.call_id, "type": "function",
+                "function": {"name": fn, "arguments": json.dumps(args, ensure_ascii=False)}}
+        messages[0]["content"] += (
+            "\n\n## Продолжение прерванного хода\n\nПредыдущий ход по последнему сообщению "
+            "пользователя прервался перезапуском сервера, пока ждал подтверждения действия. "
+            "Пользователь уже принял решение — результат ниже. Продолжи выполнение просьбы "
+            "с этого места, не повторяй уже сделанное.")
+        messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        result = await self._tool_step(req, emitter, state, call, tool_ctx, 0,
+                                       preapproved=(r.verdict, r.approval_id))
+        messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
 
     async def _llm_step(self, req, emitter, state, messages, schemas, ctx, idx):
         step_id = await self.store.start_step(req.run_id, len(state.steps_done), "llm",
@@ -199,7 +239,8 @@ class AgentRuntime:
             "tool_calls": [c["function"]["name"] for c in calls]})
         return content, calls
 
-    async def _tool_step(self, req, emitter, state, call, tool_ctx, idx) -> str:
+    async def _tool_step(self, req, emitter, state, call, tool_ctx, idx,
+                         preapproved: tuple[Verdict, uuid.UUID] | None = None) -> str:
         fn_name = call["function"]["name"]
         raw_args = call["function"]["arguments"]
         spec = self.hub.spec_by_function(fn_name)
@@ -228,9 +269,13 @@ class AgentRuntime:
             reason = verdict.reason
 
         approval_id = None
-        if verdict_status == "needs_approval" and self.approvals is not None:
+        decision = None
+        if preapproved is not None and verdict_status != "denied":
+            decision, approval_id = preapproved  # decided by the user before a restart
+        elif verdict_status == "needs_approval" and self.approvals is not None:
             decision, approval_id = await self._ask_approval(req, emitter, state, call, spec,
                                                              args, reason, base)
+        if decision is not None:
             if decision.status == "approved":
                 verdict_status, raw_args = "allowed", json.dumps(decision.args,
                                                                 ensure_ascii=False)
@@ -276,10 +321,12 @@ class AgentRuntime:
     async def _ask_approval(self, req, emitter, state, call, spec, args, reason, base):
         # status first: whoever sees the pending approval must see the run waiting
         await self.store.set_status(req.run_id, "awaiting_approval")
+        state.awaiting_approval = True  # stays set if cancelled while waiting (see execute)
         row = await self.approvals.request(
             run_id=req.run_id, chat_id=req.chat_id, call_id=call["id"], tool_id=spec.id,
             risk=int(spec.risk), args=args, input_schema=spec.input_schema, reason=reason,
             explanation=state.interim)
+        state.approval_id = row.id
         await emitter.emit("tool_call", {**base, "status": "awaiting_approval",
                                          "approval_id": str(row.id), "reason": reason})
         await emitter.emit("approval_required", {
@@ -289,6 +336,8 @@ class AgentRuntime:
         loop = asyncio.get_running_loop()
         started = loop.time()
         decision = await self.approvals.wait(row.id)
+        state.approval_id = None
+        state.awaiting_approval = False
         if state.deadline is not None and state.deadline.when() is not None:
             # Waiting for a human must not eat the run's own time budget.
             state.deadline.reschedule(state.deadline.when() + (loop.time() - started))
@@ -306,6 +355,8 @@ class _RunState:
         self.interim: str = ""
         self.deadline: asyncio.Timeout | None = None
         self.tainted = False
+        self.awaiting_approval = False
+        self.approval_id: uuid.UUID | None = None
         self.tool_log: list[dict] = []
         self.steps_done: list[uuid.UUID] = []
 

@@ -1,6 +1,5 @@
-"""Context Builder v1: system prompt + current date/time + recent history.
-
-Stage 3 adds profile, behavior rules, memory and tasks blocks (docs/ARCHITECTURE.md D.5.4).
+"""Context Builder: system prompt + date/time + owner instructions + memory + the chat
+summary (agent/summary.py) + the messages after it.
 """
 
 import uuid
@@ -43,10 +42,13 @@ class ContextBuilder:
     async def build(self, chat_id: uuid.UUID, principal: str = "secretary") -> list[dict]:
         async with self.sessions() as s:
             chat = await s.get(Chat, chat_id)
+            q = select(Message).where(Message.chat_id == chat_id)
+            if chat and chat.summary_upto is not None:
+                q = q.where(Message.created_at > chat.summary_upto)  # the rest is in the summary
+            # the summarizer keeps this at <= history_messages; the slack covers its lag
             rows = (await s.execute(
-                select(Message).where(Message.chat_id == chat_id)
-                .order_by(Message.created_at.desc(), Message.id.desc())
-                .limit(self.history_messages)
+                q.order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(self.history_messages + self.history_messages // 2)
             )).scalars().all()
         system = load_prompt("system") + "\n\n" + datetime_context(self.tz)
         if self.custom_instructions.strip():
