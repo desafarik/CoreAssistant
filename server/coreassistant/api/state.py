@@ -46,6 +46,7 @@ from coreassistant.tools.builtin import (
 from coreassistant.tools.hub import ToolHub
 from coreassistant.tools.policy import Policy
 from coreassistant.tools.providers.mcp import MCPManager
+from coreassistant.voice.engine import VoiceEngine
 
 
 @dataclass
@@ -81,6 +82,7 @@ class AppState:
     jobs: JobQueue
     worker: Worker
     research: ResearchEngine
+    voice: VoiceEngine
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -153,14 +155,19 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     secrets = SecretStore(sessions, key_file.resolve())
     config = ConfigService(settings, sessions, secrets)
     mcp = MCPManager(hub, secrets)
+    voice = VoiceEngine(settings.resolved_voice_dir(), ffmpeg=settings.ffmpeg,
+                        threads=settings.voice_threads, asr_model=settings.voice_stt_model,
+                        tts_model=settings.voice_tts_model, speed=settings.voice_speed,
+                        enabled=settings.voice_enabled)
     telegram = TelegramBot(sessions, secrets)
+    telegram.voice = voice
     notifier.channels.append(telegram)
     jobs = JobQueue(sessions)
     worker = Worker(sessions, jobs, tz=tz, tick_s=settings.worker_tick_s,
                     paused_kinds=lambda: {"automation"} if runtime.kill_switch else set())
     state = AppState(settings, engine, sessions, bus, store, spend, gateway, hub, manager,
                      secrets, config, audit, approvals, mcp, memory, notifier, telegram, tasks,
-                     automations, digest, jobs, worker, research)
+                     automations, digest, jobs, worker, research, voice)
     state._tz_ref = tz_ref
     await config.load()
     await config.apply(state)

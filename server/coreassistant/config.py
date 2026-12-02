@@ -83,6 +83,18 @@ class Settings(BaseSettings):
     searxng_url: str = ""
     timezone: str = "Europe/Moscow"
 
+    # Voice (stage 5): models in <voice_dir> (default <data_dir>/voice), ffmpeg from PATH
+    voice_enabled: bool = True
+    voice_dir: Path | None = None
+    voice_stt_model: str = ""  # folder name; empty = newest *giga-am* folder
+    voice_tts_model: str = ""  # folder name; empty = newest vits-piper-* folder
+    voice_speed: float = 1.0
+    voice_threads: int = 4
+    ffmpeg: str = ""
+
+    def resolved_voice_dir(self) -> Path:
+        return (self.voice_dir or self.data_dir / "voice").resolve()
+
     def resolved_workspace(self) -> Path:
         return (self.workspace_dir or self.data_dir / "workspace").resolve()
 

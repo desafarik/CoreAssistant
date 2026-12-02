@@ -31,8 +31,16 @@ class BotAPI:
         self.valid = {TOKEN}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/file/"):  # file download
+            self.calls.append(("download", {"path": request.url.path}))
+            return httpx.Response(200, content=b"OggS-voice-from-user")
         token, method = request.url.path.split("/bot", 1)[1].split("/")
-        params = json.loads(request.content or b"{}")
+        if request.headers.get("content-type", "").startswith("multipart/"):
+            body = request.read()
+            params = {"multipart": True, "size": len(body), "ogg": b"OggS-reply" in body,
+                      "chat_id": 42 if b'name="chat_id"\r\n\r\n42' in body else None}
+        else:
+            params = json.loads(request.content or b"{}")
         if token not in self.valid:
             return httpx.Response(401, json={"ok": False, "description": "Unauthorized"})
         self.calls.append((method, params))
@@ -40,6 +48,9 @@ class BotAPI:
             return httpx.Response(200, json={"ok": True, "result": {"username": "ca_test_bot"}})
         if method == "getUpdates":
             return httpx.Response(200, json={"ok": True, "result": []})
+        if method == "getFile":
+            return httpx.Response(200, json={"ok": True, "result": {
+                "file_id": params["file_id"], "file_size": 2000, "file_path": "voice/f1.oga"}})
         if method == "sendMessage":
             return httpx.Response(200, json={"ok": True, "result": {"message_id": len(self.calls)}})
         return httpx.Response(200, json={"ok": True, "result": True})
@@ -136,3 +147,91 @@ async def test_callbacks_and_stop(bot):
 
     await bot.handle(msg(42, "/stop"))
     assert stopped == [True] and "Стоп-кран" in bot.api.sent()[-1]["text"]
+
+
+class FakeVoice:
+    def __init__(self, heard="Напомни купить хлеб."):
+        self.heard, self.got, self.spoken = heard, b"", []
+
+    async def transcribe(self, data):
+        from coreassistant.voice.engine import Transcript
+        self.got = data
+        return Transcript(self.heard, 1.0, 0.1)
+
+    async def speak_ogg(self, text):
+        self.spoken.append(text)
+        return b"OggS-reply"
+
+
+async def test_voice_message(bot):
+    await bot.set_token(TOKEN)
+    bot.link = {"chat_id": 42}
+    bot.voice = FakeVoice()
+    asked = []
+
+    async def fake_chat(text, spoken=False):
+        asked.append((text, spoken))
+        await bot.send_text("Хорошо, напомню.")
+        if spoken:
+            ogg = await bot.voice.speak_ogg("Хорошо, напомню.")
+            await bot.upload("sendVoice", "voice", "reply.ogg", ogg, "audio/ogg", chat_id=42)
+    bot._chat = fake_chat
+
+    voice = {"message": {"chat": {"id": 42}, "from": {"username": "ivan"},
+                         "voice": {"file_id": "F1", "duration": 2, "mime_type": "audio/ogg"}}}
+    await bot.handle(voice)
+    assert bot.voice.got == b"OggS-voice-from-user"
+    assert ("download", {"path": f"/file/bot{TOKEN}/voice/f1.oga"}) in bot.api.calls
+    assert asked == [("Напомни купить хлеб.", True)]
+    assert any(p.get("text") == "🎤 Напомни купить хлеб." for p in bot.api.sent())
+    sent_voice = [p for m, p in bot.api.calls if m == "sendVoice"]
+    assert sent_voice and sent_voice[0]["ogg"] and sent_voice[0]["chat_id"] == 42
+
+    # silence -> a hint, no run
+    bot.voice = FakeVoice(heard="")
+    await bot.handle(voice)
+    assert len(asked) == 1 and "Ничего не расслышал" in bot.api.sent()[-1]["text"]
+
+    # strangers' voice messages are ignored
+    before = len(bot.api.calls)
+    await bot.handle({"message": {**voice["message"], "chat": {"id": 7}}})
+    assert len(bot.api.calls) == before
+
+    # no voice engine -> explanation
+    bot.voice = None
+    await bot.handle(voice)
+    assert "не поддерживаются" in bot.api.sent()[-1]["text"]
+
+
+async def test_spoken_reply_after_run(bot):
+    """_chat(spoken=True) sends the text and then the same reply as a voice message."""
+    import asyncio
+
+    from coreassistant.db.models import Chat, Message
+
+    await bot.set_token(TOKEN)
+    bot.link = {"chat_id": 42}
+    bot.voice = FakeVoice()
+    run_id = uuid.uuid4()
+
+    class Acc:
+        pass
+
+    class Manager:
+        tasks = {}
+
+        async def submit(self, chat_id, text, _):
+            async with bot.sessions.begin() as s:
+                s.add(Message(chat_id=chat_id, role="assistant", content="**Готово**",
+                              run_id=run_id))
+            a = Acc()
+            a.run_id = run_id
+            return a
+    bot.manager = Manager()
+    await bot._chat("сделай", spoken=True)
+    await asyncio.sleep(0)
+    assert bot.api.sent()[-1]["text"] == "**Готово**"
+    assert bot.voice.spoken == ["**Готово**"]
+    assert [m for m, _ in bot.api.calls].count("sendVoice") == 1
+    async with bot.sessions() as s:
+        assert await s.get(Chat, uuid.UUID(bot.link["panel_chat_id"]))

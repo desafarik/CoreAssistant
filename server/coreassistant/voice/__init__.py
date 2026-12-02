@@ -1,1 +1,1 @@
-"""Voice pipeline (Pipecat): VAD, turn detection, STT, TTS, barge-in, /ws/voice protocol."""
+"""Voice: local speech recognition and synthesis (sherpa-onnx, offline, CPU)."""

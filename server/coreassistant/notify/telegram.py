@@ -1,4 +1,4 @@
-"""Telegram bot: notifications, approvals with buttons, quick chat, /stop.
+"""Telegram bot: notifications, approvals with buttons, quick chat, voice messages, /stop.
 
 Long polling (getUpdates) — the server never needs a public address. Only the linked
 chat is served: linking is done with a one-time code shown in the panel
@@ -22,6 +22,7 @@ TOKEN_SECRET = "telegram_bot_token"
 SETTINGS_KEY = "telegram"
 API = "https://api.telegram.org"
 MAX_TEXT = 4000
+MAX_VOICE_BYTES = 20 * 1024 * 1024  # Bot API getFile limit
 
 
 class TelegramBot:
@@ -42,6 +43,7 @@ class TelegramBot:
         self.approvals = None
         self.audit = None
         self.on_stop = None  # async callable: engage kill switch
+        self.voice = None  # VoiceEngine: speech in, spoken replies out
         self._task: asyncio.Task | None = None
         self._offset = 0
 
@@ -106,6 +108,28 @@ class TelegramBot:
         if not data.get("ok"):
             raise RuntimeError(f"Telegram {method}: {data.get('description', r.status_code)}")
         return data.get("result")
+
+    async def upload(self, method: str, field: str, filename: str, data: bytes,
+                     mime: str, **params) -> dict:
+        if not self.token:
+            raise RuntimeError("токен бота не задан")
+        async with httpx.AsyncClient(timeout=120, transport=self.transport) as c:
+            r = await c.post(f"{API}/bot{self.token}/{method}",
+                             data={k: str(v) for k, v in params.items()},
+                             files={field: (filename, data, mime)})
+        res = r.json()
+        if not res.get("ok"):
+            raise RuntimeError(f"Telegram {method}: {res.get('description', r.status_code)}")
+        return res.get("result")
+
+    async def download(self, file_id: str) -> bytes:
+        info = await self.call("getFile", file_id=file_id)
+        if (info.get("file_size") or 0) > MAX_VOICE_BYTES:
+            raise ValueError("файл больше 20 МБ")
+        async with httpx.AsyncClient(timeout=120, transport=self.transport) as c:
+            r = await c.get(f"{API}/file/bot{self.token}/{info['file_path']}")
+        r.raise_for_status()
+        return r.content
 
     async def send_text(self, text: str, buttons: list | None = None) -> list[int]:
         chat_id = self.link.get("chat_id")
@@ -174,6 +198,9 @@ class TelegramBot:
         msg = u.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
         text = (msg.get("text") or "").strip()
+        audio = msg.get("voice") or msg.get("audio")
+        if chat_id and audio and not text and chat_id == self.link.get("chat_id"):
+            return await self._voice(audio)
         if not chat_id or not text:
             return
         if text.startswith("/start"):
@@ -235,7 +262,22 @@ class TelegramBot:
                             message_id=m["message_id"], reply_markup={"inline_keyboard": []})
             await self.call("sendMessage", chat_id=chat_id, text=f"→ {answer}")
 
-    async def _chat(self, text: str) -> None:
+    async def _voice(self, audio: dict) -> None:
+        if not self.voice:
+            return await self.send_text("Голосовые сообщения не поддерживаются на этом сервере.")
+        with contextlib.suppress(Exception):
+            await self.call("sendChatAction", chat_id=self.link["chat_id"], action="typing")
+        try:
+            data = await self.download(audio["file_id"])
+            heard = (await self.voice.transcribe(data)).text
+        except Exception as e:  # noqa: BLE001 — not set up / bad audio / network
+            return await self.send_text(f"🎤 Не удалось распознать: {str(e)[:300]}")
+        if not heard:
+            return await self.send_text("🎤 Ничего не расслышал — попробуйте ещё раз.")
+        await self.send_text(f"🎤 {heard}")
+        await self._chat(heard, spoken=True)
+
+    async def _chat(self, text: str, spoken: bool = False) -> None:
         chat_id = await self._panel_chat()
         with contextlib.suppress(Exception):
             await self.call("sendChatAction", chat_id=self.link["chat_id"], action="typing")
@@ -251,6 +293,16 @@ class TelegramBot:
             reply = await s.scalar(select(Message.content).where(
                 Message.run_id == acc.run_id, Message.role == "assistant"))
         await self.send_text(reply or "(ответа нет — см. панель)")
+        if spoken and reply and self.voice:
+            try:
+                with contextlib.suppress(Exception):
+                    await self.call("sendChatAction", chat_id=self.link["chat_id"],
+                                    action="record_voice")
+                ogg = await self.voice.speak_ogg(reply)
+                await self.upload("sendVoice", "voice", "reply.ogg", ogg, "audio/ogg",
+                                  chat_id=self.link["chat_id"])
+            except Exception:  # noqa: BLE001 — the text reply is already there
+                log.exception("telegram voice reply failed")
 
     async def _panel_chat(self) -> uuid.UUID:
         cid = self.link.get("panel_chat_id")

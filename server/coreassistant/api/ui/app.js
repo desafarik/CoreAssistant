@@ -60,25 +60,101 @@ function el(tag, attrs = {}, ...children) {
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+// ---------------------------------------------------------------- markdown
+// Small, safe Markdown renderer: everything is escaped first, only known constructs become
+// tags. Handles text that is still streaming in (an unfinished table stays a paragraph).
+function mdInline(text) {
+  const codes = [];
+  let h = esc(text).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  const link = (href, label) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  const links = [];
+  h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, l, u) => { links.push(link(u, l)); return `\u0001${links.length - 1}\u0001`; });
+  h = h.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, p, u) => { links.push(link(u, u)); return `${p}\u0001${links.length - 1}\u0001`; });
+  h = h.replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/__(?=\S)([^_\n]+?)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*(?=\S)([^*\n]+?)\*(?!\w)/g, "$1<em>$2</em>")
+    .replace(/(^|[^_\wА-Яа-яЁё])_(?=\S)([^_\n]+?)_(?![\wА-Яа-яЁё])/g, "$1<em>$2</em>")
+    .replace(/~~(?=\S)([^~\n]+?)~~/g, "<del>$1</del>");
+  return h.replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i])
+    .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[+i]}</code>`);
+}
+
+const MD_LIST = /^(\s*)([-*+•]|\d{1,3}[.)])\s+(.*)$/;
+const MD_TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const mdCells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
 function renderMarkdown(src) {
-  const parts = String(src).split(/```/);
-  return parts.map((part, i) => {
-    if (i % 2 === 1) {
-      const body = part.replace(/^[\w+-]*\n/, "").replace(/\n$/, "");
-      return `<pre><code>${esc(body)}</code></pre>`;
+  const lines = String(src ?? "").replace(/\r/g, "").split("\n");
+  const out = [];
+  let para = [];
+  const flush = () => { if (para.length) { out.push(`<p>${para.map(mdInline).join("<br>")}</p>`); para = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^\s*```/);
+    if (fence) {
+      flush();
+      const body = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i]);
+      out.push(`<pre><code>${esc(body.join("\n"))}</code></pre>`);
+      continue;
     }
-    if (i > 0) part = part.replace(/^\n/, "");
-    if (i < parts.length - 1) part = part.replace(/\n$/, "");
-    let h = esc(part);
-    h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-    h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-    h = h.replace(/^#{1,6} (.+)$/gm, "<strong>$1</strong>");
-    h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-    h = h.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g,
-      '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
-    return h;
-  }).join("");
+    if (!line.trim()) { flush(); continue; }
+    const hd = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (hd) { flush(); const n = Math.min(6, hd[1].length + 2); out.push(`<h${n} class="md-h">${mdInline(hd[2])}</h${n}>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push("<hr>"); continue; }
+    if (line.includes("|") && i + 1 < lines.length && MD_TABLE_SEP.test(lines[i + 1])) {
+      flush();
+      const head = mdCells(line);
+      const align = mdCells(lines[i + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : ""));
+      const td = (tag, c, k) => { const cls = [align[k] ? `al-${align[k]}` : "", c.length <= 16 ? "nw" : ""].filter(Boolean).join(" "); return `<${tag}${cls ? ` class="${cls}"` : ""}>${mdInline(c)}</${tag}>`; };
+      const rows = [];
+      i += 1;
+      while (i + 1 < lines.length && lines[i + 1].includes("|") && lines[i + 1].trim()) {
+        const cells = mdCells(lines[++i]);
+        rows.push(`<tr>${head.map((_, k) => td("td", cells[k] ?? "", k)).join("")}</tr>`);
+      }
+      out.push(`<div class="md-table"><table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      flush();
+      const quote = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
+      i--;
+      out.push(`<blockquote>${renderMarkdown(quote.join("\n"))}</blockquote>`);
+      continue;
+    }
+    if (MD_LIST.test(line)) {
+      flush();
+      // nested lists by indentation; a stack of [indent, tag]
+      const stack = [];
+      let html = "";
+      for (; i < lines.length; i++) {
+        const m = lines[i].match(MD_LIST);
+        if (!m) {
+          if (lines[i].trim() && /^\s{2,}/.test(lines[i])) { html += `<br>${mdInline(lines[i].trim())}`; continue; }
+          break;
+        }
+        const indent = m[1].replace(/\t/g, "    ").length;
+        const tag = /\d/.test(m[2]) ? "ol" : "ul";
+        while (stack.length && indent < stack[stack.length - 1][0]) html += `</li></${stack.pop()[1]}>`;
+        const top = stack[stack.length - 1];
+        if (!top || indent > top[0]) {
+          const start = tag === "ol" && parseInt(m[2], 10) !== 1 ? ` start="${parseInt(m[2], 10)}"` : "";
+          html += `<${tag}${start}>`;
+          stack.push([indent, tag]);
+        } else html += "</li>";
+        html += `<li>${mdInline(m[3])}`;
+      }
+      i--;
+      while (stack.length) html += `</li></${stack.pop()[1]}>`;
+      out.push(html);
+      continue;
+    }
+    para.push(line);
+  }
+  flush();
+  return out.join("");
 }
 
 function fmtTime(iso) {
@@ -302,17 +378,18 @@ const userBubble = (text) => el("div", { class: "msg user" }, el("div", { class:
 function savedAssistant(m) {
   const chips = (m.meta?.tool_calls || []).map((t) => el("span", { class: "pill" },
     `${toolName(t.tool)}: ${TOOL_STATUS[t.status] || t.status}`));
-  const body = el("div", { class: "body" });
+  const body = el("div", { class: "body md" });
   body.innerHTML = renderMarkdown(m.content);
   return el("div", { class: "msg assistant" },
     chips.length ? el("div", { class: "chips" }, chips) : null, body,
     el("div", { class: "foot" }, el("span", {}, fmtTime(m.created_at)),
       m.meta?.interrupted ? el("span", {}, `[${RUN_STATUS[m.meta.interrupted] || m.meta.interrupted}]`) : null,
-      m.run_id ? el("button", { class: "ghost", onclick: () => openRun(m.run_id) }, "детали") : null));
+      m.run_id ? el("button", { class: "ghost", onclick: () => openRun(m.run_id) }, "детали") : null,
+      m.content ? speakButton(() => m.content) : null));
 }
 
-async function send(ev) {
-  ev?.preventDefault();
+async function send(ev, opts = {}) {
+  ev?.preventDefault?.();
   const input = $("input");
   const text = input.value.trim();
   if (!text || !S.chatId || S.activeByChat.has(S.chatId)) return;
@@ -326,6 +403,7 @@ async function send(ev) {
   try {
     const acc = await post(`/api/v1/chats/${S.chatId}/messages`, { text, client_msg_id: uuid() });
     S.activeByChat.set(S.chatId, acc.run_id);
+    if (opts.voice) VOICE.runs.add(acc.run_id);
     runView(acc.run_id, S.chatId);
   } catch (e) {
     box.append(el("div", { class: "msg assistant" }, el("div", { class: "err" }, `Не отправлено: ${e.message}`)));
@@ -390,8 +468,10 @@ function handleEvent(ev) {
       const u = d.usage || {};
       r.foot.replaceChildren(el("span", {}, RUN_STATUS[d.status] || d.status),
         el("span", {}, `${u.llm_calls || 0} вызов(а) LLM · ${money(u.cost_usd)}`),
-        el("button", { class: "ghost", onclick: () => openRun(ev.run_id) }, "детали"));
+        el("button", { class: "ghost", onclick: () => openRun(ev.run_id) }, "детали"),
+        r.text ? speakButton(() => r.text) : null);
       if (!r.text && d.status !== "succeeded") r.body.textContent = "—";
+      if (VOICE.runs.delete(ev.run_id) && r.text && VOICE.autospeak && !ev.replay) speak(r.text);
       loadChats();
       break;
     }
@@ -1589,7 +1669,7 @@ async function openResearch(id) {
 
   let reportCard = null;
   if (r.report) {
-    const body = el("div", { class: "research-report msg-body" });
+    const body = el("div", { class: "research-report msg-body md" });
     body.innerHTML = citeLinks(renderMarkdown(r.report));
     body.addEventListener("click", (e) => {
       const a = e.target.closest("a.cite");
@@ -1644,6 +1724,109 @@ async function downloadResearch(r) {
   } catch (e) { toast(`Не скачано: ${e.message}`, true); }
 }
 
+// ---------------------------------------------------------------- voice (chat composer)
+// Push-to-talk: record in the browser, recognise on the server (local model), send as text.
+// Replies to voice messages are read aloud (toggle 🔊/🔇, remembered in this browser).
+const VOICE = { rec: null, chunks: [], stream: null, cancelled: false, runs: new Set(),
+  audio: null, audioUrl: null, playingBtn: null, autospeak: true };
+try { VOICE.autospeak = localStorage.getItem("ca.autospeak") !== "0"; } catch { /* storage off */ }
+
+async function voiceFetch(path, opts) {
+  const resp = await fetch(path, { ...opts, headers: { Authorization: `Bearer ${S.token}`, ...(opts.headers || {}) } });
+  if (!resp.ok) {
+    let d = await resp.text();
+    try { d = JSON.parse(d).detail ?? d; } catch { /* plain text */ }
+    throw new Error(d || `HTTP ${resp.status}`);
+  }
+  return resp;
+}
+
+function setMic(state) {
+  const b = $("mic");
+  b.classList.toggle("recording", state === "rec");
+  b.classList.toggle("busy", state === "busy");
+  b.textContent = state === "rec" ? "⏺" : state === "busy" ? "…" : "🎤";
+  b.disabled = state === "busy";
+}
+
+async function toggleMic() {
+  if (VOICE.rec) { VOICE.rec.stop(); return; }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    toast("Микрофон доступен только по https или на 127.0.0.1", true);
+    return;
+  }
+  if (!S.chatId) { toast("Сначала выберите или создайте чат", true); return; }
+  try {
+    VOICE.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch (e) { toast(`Нет доступа к микрофону: ${e.message}`, true); return; }
+  stopSpeaking();
+  VOICE.chunks = [];
+  VOICE.cancelled = false;
+  const rec = new MediaRecorder(VOICE.stream);
+  VOICE.rec = rec;
+  rec.ondataavailable = (e) => { if (e.data.size) VOICE.chunks.push(e.data); };
+  rec.onstop = async () => {
+    VOICE.stream.getTracks().forEach((t) => t.stop());
+    VOICE.rec = null;
+    if (VOICE.cancelled || !VOICE.chunks.length) { setMic("idle"); return; }
+    setMic("busy");
+    try {
+      const blob = new Blob(VOICE.chunks, { type: rec.mimeType || "audio/webm" });
+      const r = await (await voiceFetch("/api/v1/voice/transcribe", { method: "POST", body: blob,
+        headers: { "Content-Type": "application/octet-stream" } })).json();
+      if (!r.text) { toast("Ничего не расслышал — попробуйте ещё раз"); return; }
+      const input = $("input");
+      input.value = input.value.trim() ? `${input.value.trimEnd()} ${r.text}` : r.text;
+      autoGrow();
+      if (S.activeByChat.has(S.chatId)) { toast("Ассистент ещё отвечает — текст оставлен в поле ввода"); return; }
+      await send(null, { voice: true });
+    } catch (e) { toast(`Не распознано: ${e.message}`, true); } finally { setMic("idle"); }
+  };
+  rec.start();
+  setMic("rec");
+}
+
+function cancelMic() {
+  if (!VOICE.rec) return false;
+  VOICE.cancelled = true;
+  VOICE.rec.stop();
+  return true;
+}
+
+function stopSpeaking() {
+  if (VOICE.audio) { VOICE.audio.pause(); VOICE.audio = null; }
+  if (VOICE.audioUrl) { URL.revokeObjectURL(VOICE.audioUrl); VOICE.audioUrl = null; }
+  if (VOICE.playingBtn) { VOICE.playingBtn.textContent = "🔊"; VOICE.playingBtn = null; }
+}
+
+async function speak(text, btn = null) {
+  stopSpeaking();
+  if (btn) { btn.textContent = "…"; VOICE.playingBtn = btn; }
+  try {
+    const blob = await (await voiceFetch("/api/v1/voice/speak", { method: "POST",
+      body: JSON.stringify({ text }), headers: { "Content-Type": "application/json" } })).blob();
+    if (btn && VOICE.playingBtn !== btn) return; // stopped or replaced meanwhile
+    VOICE.audioUrl = URL.createObjectURL(blob);
+    VOICE.audio = new Audio(VOICE.audioUrl);
+    VOICE.audio.onended = stopSpeaking;
+    if (btn) btn.textContent = "⏹";
+    await VOICE.audio.play();
+  } catch (e) { stopSpeaking(); toast(`Озвучка: ${e.message}`, true); }
+}
+
+function speakButton(getText) {
+  const b = el("button", { class: "ghost speak", title: "Прочитать вслух" }, "🔊");
+  b.onclick = () => (VOICE.playingBtn === b ? stopSpeaking() : speak(getText(), b));
+  return b;
+}
+
+function renderAutospeak() {
+  const b = $("autospeak");
+  b.textContent = VOICE.autospeak ? "🔊" : "🔇";
+  b.title = VOICE.autospeak ? "Ответы на голосовые сообщения читаются вслух (нажмите, чтобы выключить)"
+    : "Ответы на голосовые сообщения не озвучиваются (нажмите, чтобы включить)";
+}
+
 // ---------------------------------------------------------------- uploads (chat composer)
 async function uploadFiles(files) {
   const input = $("input");
@@ -1693,7 +1876,7 @@ async function loadNotifications() {
     el("div", { class: "row" }, el("span", {}, KIND[n.kind] || "🔔"), el("strong", {}, n.title), el("span", { class: "spacer" }),
       n.channels?.telegram && !n.channels.telegram.skipped ? pill(n.channels.telegram.ok ? "Telegram ✓" : "Telegram ✗", n.channels.telegram.ok ? "ok" : "err") : null,
       el("span", { class: "muted small" }, fmtDT(n.created_at))),
-    n.body ? el("div", { class: "msg-body" }) : null,
+    n.body ? el("div", { class: "msg-body md" }) : null,
     el("div", { class: "row small" },
       n.link ? el("button", { class: "ghost small", onclick: () => followLink(n.link) }, "открыть") : null,
       n.read_at ? null : el("button", { class: "ghost small", onclick: async () => { await post("/api/v1/notifications/read", { ids: [n.id] }); loadNotifications(); } }, "прочитано"))));
@@ -1920,6 +2103,15 @@ document.addEventListener("click", () => {
 $("new-chat").addEventListener("click", newChat);
 $("composer").addEventListener("submit", send);
 $("attach").addEventListener("click", () => $("attach-file").click());
+$("mic").addEventListener("click", toggleMic);
+$("autospeak").addEventListener("click", () => {
+  VOICE.autospeak = !VOICE.autospeak;
+  try { localStorage.setItem("ca.autospeak", VOICE.autospeak ? "1" : "0"); } catch { /* storage off */ }
+  if (!VOICE.autospeak) stopSpeaking();
+  renderAutospeak();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && (cancelMic() || VOICE.audio)) stopSpeaking(); });
+renderAutospeak();
 $("attach-file").addEventListener("change", (e) => uploadFiles([...e.target.files]).finally(() => { e.target.value = ""; }));
 $("cancel").addEventListener("click", () => cancelRun());
 $("input").addEventListener("input", autoGrow);
