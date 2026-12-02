@@ -288,10 +288,13 @@ class TelegramBot:
 
     async def _document(self, msg: dict) -> None:
         caption = (msg.get("caption") or "").strip()
-        if msg.get("photo") and not msg.get("document"):
-            return await self.send_text("🖼 Картинки я пока не разбираю. PDF, DOCX, TXT или CSV — "
-                                        "пришлите файлом (документом).")
-        doc = msg["document"]
+        if msg.get("document"):
+            doc = msg["document"]
+            default = "Посмотри этот файл и коротко расскажи, что в нём."
+        else:  # a photo: the largest of the sizes Telegram offers
+            doc = dict(max(msg["photo"], key=lambda p: p.get("file_size") or 0))
+            doc["file_name"] = f"photo-{doc.get('file_unique_id', 'telegram')}.jpg"
+            default = "Посмотри это фото: если на нём текст или документ — расскажи, что там."
         if self.workspace is None:
             return await self.send_text("Приём файлов не настроен на сервере.")
         if (doc.get("file_size") or 0) > MAX_VOICE_BYTES:
@@ -307,8 +310,7 @@ class TelegramBot:
             await self.audit.write("telegram", "file_upload", target=rel,
                                    details={"size": len(data)})
         await self.send_text(f"📎 Получил: {rel}")
-        await self._chat(f"{caption or 'Посмотри этот файл и коротко расскажи, что в нём.'}"
-                         f"\nФайл: {rel}")
+        await self._chat(f"{caption or default}\nФайл: {rel}")
 
     async def _send_files(self, reply: str) -> None:
         """Documents the assistant linked as [name](#file:path) go out as Telegram files."""
@@ -318,8 +320,13 @@ class TelegramBot:
         for target in files:
             try:
                 data = await asyncio.to_thread(target.read_bytes)
-                await self.upload("sendDocument", "document", target.name, data,
-                                  "application/octet-stream", chat_id=self.link["chat_id"])
+                if target.suffix.lower() in (".png", ".jpg", ".jpeg") and len(data) < 10 << 20:
+                    await self.upload("sendPhoto", "photo", target.name, data,
+                                      "image/png" if target.suffix.lower() == ".png"
+                                      else "image/jpeg", chat_id=self.link["chat_id"])
+                else:
+                    await self.upload("sendDocument", "document", target.name, data,
+                                      "application/octet-stream", chat_id=self.link["chat_id"])
             except Exception:  # noqa: BLE001 — the text reply is already there
                 log.exception("telegram document send failed")
 
@@ -338,7 +345,8 @@ class TelegramBot:
         async with self.sessions() as s:
             reply = await s.scalar(select(Message.content).where(
                 Message.run_id == acc.run_id, Message.role == "assistant"))
-        shown = FILE_LINK.sub(lambda m: f"📄 {m.group(1)}", reply or "")
+        shown = FILE_LINK.sub(lambda m: ("🖼 график" if m.group(0).startswith("!")
+                                         else f"📄 {m.group(1)}"), reply or "")
         await self.send_text(shown or "(ответа нет — см. панель)")
         if reply and "#file:" in reply:
             await self._send_files(reply)

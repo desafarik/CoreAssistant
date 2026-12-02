@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-FILE_LINK = re.compile(r"\[([^\]\n]+)\]\(#file:([^\s)]+)\)")
+FILE_LINK = re.compile(r"!?\[([^\]\n]*)\]\(#file:([^\s)]+)\)")  # links and images
 
 
 def safe_filename(name: str, default: str = "file") -> str:

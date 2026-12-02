@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 UI_DIR = Path(__file__).resolve().parents[1] / "ui"
 
 # Everything from our own origin only; no inline scripts, no third-party resources.
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
        "media-src 'self' blob:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 HEADERS = {"Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff",

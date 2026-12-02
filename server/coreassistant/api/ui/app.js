@@ -74,6 +74,10 @@ function mdInline(text) {
   let h = esc(text).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   const link = (href, label) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   const links = [];
+  h = h.replace(/!\[([^\]\n]*)\]\(#file:([^\s)"'<>]+)\)/g, (_, l, p) => {
+    links.push(`<img class="file-img" data-file="${p}" alt="${l}" title="${l} — нажмите, чтобы скачать">`);
+    return `\u0001${links.length - 1}\u0001`;
+  });
   h = h.replace(/\[([^\]\n]+)\]\(#file:([^\s)"'<>]+)\)/g, (_, l, p) => {
     links.push(`<a href="#" class="file-link" data-file="${p}" title="скачать">📄 ${l}</a>`);
     return `\u0001${links.length - 1}\u0001`;
@@ -1062,16 +1066,23 @@ async function loadSystem() {
         kv("Docker", s.sandbox.docker ? pill("работает", "ok") : pill("недоступен", "err")),
         kv("Образ", s.sandbox.image ? pill(s.sandbox.image_name || "есть", "ok") : pill("не собран", "err")),
         s.sandbox.error ? kv("Подробности", el("span", { class: "error small" }, s.sandbox.error)) : [])),
+      el("div", { class: "card" }, el("h3", {}, "Распознавание текста (OCR)"), el("div", { class: "kv" },
+        kv("Состояние", s.ocr.available ? pill("работает", "ok") : pill("недоступно", "err")),
+        s.ocr.version ? kv("Программа", s.ocr.version) : [],
+        s.ocr.languages ? kv("Языки", `${s.ocr.languages} · модель ${s.ocr.model}`) : [],
+        s.ocr.error ? kv("Подробности", el("span", { class: "error small" }, s.ocr.error)) : [])),
       el("div", { class: "card" }, el("h3", {}, "Подтверждения и расширения"), el("div", { class: "kv" },
         kv("Ждут решения", s.approvals_pending ? el("button", { class: "small", onclick: () => setView("inbox") }, `${s.approvals_pending} — открыть`) : "0"),
         kv("MCP", Object.keys(s.mcp).length ? Object.entries(s.mcp).map(([k, v]) => pill(`${k}: ${v}`, v === "connected" ? "ok" : v === "error" ? "err" : "")) : "не подключены")))),
     el("div", { id: "tg-slot" }),
     el("div", { id: "google-slot" }),
+    el("div", { id: "ha-slot" }),
     el("div", { class: "card" }, el("h3", {}, "Выполняются сейчас"),
       active.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Чат", "Начат", "Статус", ""].map((h) => el("th", {}, h)))), el("tbody", {}, active))
         : el("div", { class: "muted" }, "Ничего не выполняется.")));
   $("tg-slot").replaceWith(await telegramCard());
   $("google-slot").replaceWith(await googleCard());
+  $("ha-slot").replaceWith(await homeCard());
 }
 
 async function setKill(engaged) {
@@ -1766,7 +1777,39 @@ function printResearch(r) {
   window.print();
 }
 
+// Workspace images (charts) need the auth header: fetch once, show as blob: URLs.
+const FILE_IMAGES = new Map();
+function filePath(raw) {
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+async function hydrateFileImage(img) {
+  if (img.dataset.loading) return;
+  img.dataset.loading = "1";
+  const path = filePath(img.dataset.file);
+  try {
+    let url = FILE_IMAGES.get(path);
+    if (!url) {
+      const resp = await fetch(`/api/v1/files/download?path=${encodeURIComponent(path)}`, { headers: { Authorization: `Bearer ${S.token}` } });
+      if (!resp.ok) throw new Error(String(resp.status));
+      const blob = await resp.blob();
+      if (!/^image\/(png|jpeg)$/.test(blob.type)) throw new Error(blob.type);
+      url = URL.createObjectURL(blob);
+      FILE_IMAGES.set(path, url);
+    }
+    img.src = url;
+  } catch { img.replaceWith(el("span", { class: "muted small" }, `🖼 ${path} — не удалось показать`)); }
+}
+new MutationObserver((muts) => {
+  for (const m of muts) for (const n of m.addedNodes) {
+    if (n.nodeType !== 1) continue;
+    if (n.matches?.("img.file-img")) hydrateFileImage(n);
+    n.querySelectorAll?.("img.file-img").forEach(hydrateFileImage);
+  }
+}).observe(document.body, { childList: true, subtree: true });
+
 document.addEventListener("click", (e) => {
+  const img = e.target.closest?.("img.file-img");
+  if (img) { e.preventDefault(); downloadWorkspaceFile(filePath(img.dataset.file)); return; }
   const a = e.target.closest?.("a.file-link");
   if (!a) return;
   e.preventDefault();
@@ -2195,6 +2238,62 @@ async function telegramCard() {
         await api("/api/v1/admin/telegram/token", { method: "DELETE" }); refresh();
       } }, "Удалить токен")),
     el("p", { class: "muted small" }, "В боте: просто пишите — это чат с ассистентом; /stop — стоп-кран; кнопки «Разрешить/Отклонить» — подтверждения действий."));
+  }
+  card.append(...parts);
+  return card;
+}
+
+// ---------------------------------------------------------------- Home Assistant (admin, in «Система»)
+async function homeCard() {
+  let s;
+  try { s = await api("/api/v1/admin/homeassistant"); } catch (e) { return el("div", { class: "card error" }, e.message); }
+  const card = el("div", { class: "card" });
+  const refresh = async () => card.replaceWith(await homeCard());
+  const head = el("div", { class: "card-head" }, el("h3", {}, "Home Assistant: умный дом"),
+    s.connected ? pill(`подключён${s.location_name ? ` · ${s.location_name}` : ""}`, "ok") : pill("не подключён"));
+  const parts = [head];
+  const out = el("div", { class: "small" });
+  if (!s.connected) {
+    const url = el("input", { placeholder: "http://homeassistant.local:8123", autocomplete: "off", value: s.url || "" });
+    const token = el("input", { type: "password", placeholder: "долгосрочный токен", autocomplete: "off" });
+    const verify = el("input", { type: "checkbox", checked: true });
+    parts.push(
+      el("p", { class: "small" }, "Ассистент сможет смотреть датчики и состояние устройств, историю («какая была температура ночью»), включать свет и розетки, менять температуру, управлять шторами, медиа и пылесосом. Замки, охрана, ворота, гараж и скрипты — только с вашего подтверждения; перезапуск сервера, дополнения и бэкапы ему недоступны."),
+      el("ol", { class: "small steps" },
+        el("li", {}, "В Home Assistant откройте свой профиль (внизу слева) → вкладка «Безопасность»."),
+        el("li", {}, "«Долгосрочные токены доступа» → «Создать токен», имя — например CoreAssistant. Скопируйте токен сразу: второй раз его не покажут."),
+        el("li", {}, "Вставьте сюда адрес, по которому Home Assistant открывается с этого компьютера, и токен.")),
+      el("div", { class: "form" }, field("Адрес", url), field("Токен", token, "хранится зашифрованным"),
+        el("label", { class: "small" }, verify, " проверять сертификат HTTPS (снимите для самоподписанного)")),
+      out,
+      el("div", { class: "row" }, el("button", { class: "primary", onclick: async (e) => {
+        e.target.disabled = true;
+        try { await put("/api/v1/admin/homeassistant", { url: url.value.trim(), token: token.value.trim(), verify_tls: verify.checked }); toast("Home Assistant подключён"); refresh(); }
+        catch (err) { toast(err.message, true); out.replaceChildren(el("div", { class: "error" }, err.message)); }
+        finally { e.target.disabled = false; }
+      } }, "Подключить")));
+  } else {
+    parts.push(el("div", { class: "kv" },
+      el("div", { class: "k" }, "Адрес"), el("div", { class: "small" }, el("code", {}, s.url)),
+      s.version ? [el("div", { class: "k" }, "Версия"), el("div", {}, s.version)] : [],
+      s.entities != null ? [el("div", { class: "k" }, "Устройств"), el("div", {}, String(s.entities))] : [],
+      s.connected_at ? [el("div", { class: "k" }, "Подключён"), el("div", {}, fmtDT(s.connected_at))] : [],
+      s.last_error ? [el("div", { class: "k" }, "Ошибка"), el("div", { class: "error small" }, s.last_error)] : []),
+      out,
+      el("div", { class: "row" },
+        el("button", { class: "small", onclick: async () => {
+          try {
+            const r = await post("/api/v1/admin/homeassistant/test");
+            out.replaceChildren(el("div", {}, `Связь есть. Устройств: ${r.entities}.`),
+              r.areas.length ? el("div", { class: "muted" }, `Комнаты: ${r.areas.join(", ")}`) : el("div", { class: "muted" }, "Комнаты не заданы (или токен не администратора) — искать устройства придётся по названиям."),
+              el("div", { class: "muted" }, r.domains.join(" · ")));
+          } catch (e) { toast(e.message, true); }
+        } }, "Проверить"),
+        el("span", { class: "spacer" }),
+        el("button", { class: "ghost small", onclick: async () => {
+          if (!confirm("Отключить Home Assistant? Токен будет удалён отсюда (в самом Home Assistant его можно удалить в профиле).")) return;
+          await api("/api/v1/admin/homeassistant", { method: "DELETE" }); refresh();
+        } }, "Отключить")));
   }
   card.append(...parts);
   return card;

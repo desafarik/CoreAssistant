@@ -3,32 +3,138 @@
 Replaces the donor's in-process ``exec`` of model-written code (vulnerability S2).
 Isolation (docs/ARCHITECTURE.md D.8.4): no network, non-root, read-only root FS,
 dropped capabilities, memory/CPU/PID limits, workspace mounted read-only, wall-clock
-timeout with ``docker kill``. Only stdout/stderr come back.
+timeout with ``docker kill``. stdout/stderr come back, plus images: the container gets
+an empty writable ``/out`` (outside the workspace); matplotlib figures left open are saved
+there automatically, and only real PNG/JPEG files are moved into ``charts/`` afterwards.
 """
 
 import asyncio
+import os
 import shutil
 import subprocess
 import uuid
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from coreassistant.tools.spec import FunctionTool, Risk, ToolContext, ToolResult, ToolSpec
 
 MAX_OUTPUT = 20_000
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 180
+CHARTS_DIR = "charts"
+MAX_IMAGES = 8
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+OUT = "/out"
+
+# Appended to the model's code: figures it drew but did not save end up in /out.
+EPILOGUE = """
+
+# --- CoreAssistant: save open matplotlib figures ---
+def _ca_save_figures():
+    import os, sys
+    if "matplotlib.pyplot" not in sys.modules:
+        return
+    import matplotlib.pyplot as plt
+    def real_image(name):  # the code saved its own chart already
+        try:
+            with open(os.path.join("/out", name), "rb") as fh:
+                head = fh.read(8)
+        except OSError:
+            return False
+        return head == b"\\x89PNG\\r\\n\\x1a\\n" or head[:3] == b"\\xff\\xd8\\xff"
+    if any(real_image(f) for f in os.listdir("/out")):
+        return
+    for i, num in enumerate(plt.get_fignums()[:8], 1):
+        plt.figure(num).savefig(f"/out/chart-{i}.png", dpi=120, bbox_inches="tight")
+try:
+    _ca_save_figures()
+except Exception as _ca_e:
+    import sys
+    print(f"(график не сохранён: {_ca_e})", file=sys.stderr)
+"""
 
 
-def docker_cmd(image: str, workspace: Path, name: str) -> list[str]:
+def docker_cmd(image: str, workspace: Path, name: str, out: Path | None = None) -> list[str]:
+    mounts = ["-v", f"{workspace}:/workspace:ro"]
+    if out is not None:
+        mounts += ["-v", f"{out}:{OUT}:rw", "-e", f"OUTPUT_DIR={OUT}"]
     return [
         "docker", "run", "--rm", "-i", "--name", name,
         "--network", "none",
         "--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128",
         "--read-only", "--tmpfs", "/tmp:rw,size=64m",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "-v", f"{workspace}:/workspace:ro", "-w", "/workspace",
+        *mounts, "-w", "/workspace",
         image, "python", "-",
     ]
+
+
+def _is_image(data: bytes) -> str | None:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    return None
+
+
+def collect_images(out: Path, workspace: Path, stem: str) -> tuple[list[str], list[str]]:
+    """Move real PNG/JPEG files from the run's /out into <workspace>/charts/.
+    Returns (saved workspace paths, skipped-file notes). Never follows links."""
+    saved, skipped = [], []
+    target_dir = Path(workspace) / CHARTS_DIR
+    for f in sorted(out.iterdir(), key=lambda x: x.name)[:50]:
+        if f.is_symlink() or not f.is_file():
+            skipped.append(f"{f.name}: не файл")
+            continue
+        if len(saved) >= MAX_IMAGES:
+            skipped.append(f"{f.name}: больше {MAX_IMAGES} картинок за запуск")
+            continue
+        size = f.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            skipped.append(f"{f.name}: больше {MAX_IMAGE_BYTES // 1048576} МБ")
+            continue
+        data = f.read_bytes()
+        ext = _is_image(data)
+        if not ext:
+            skipped.append(f"{f.name}: не PNG/JPEG")
+            continue
+        target_dir.mkdir(parents=True, exist_ok=True)
+        base = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(f.name).stem)[:40]
+        dest = target_dir / f"{stem}-{base or 'chart'}{ext}"
+        dest.write_bytes(data)
+        saved.append(f"{CHARTS_DIR}/{dest.name}")
+    return saved, skipped
+
+
+def _staging(workspace: Path) -> Path:
+    """One fixed, emptied, world-writable folder next to the workspace (the container user
+    is uid 10001; on Linux the host folder must be writable for it). Always the same path:
+    Docker Desktop asks for file-sharing permission once per new host folder, so a fresh
+    folder per run would mean a prompt per run. Runs are serialized by _RUN_LOCK."""
+    out = Path(workspace).parent / "sandbox-out"
+    out.mkdir(parents=True, exist_ok=True)
+    os.chmod(out, 0o777)  # noqa: S103 — scratch folder, emptied before and after each run
+    _empty(out)
+    return out
+
+
+def _empty(folder: Path) -> None:
+    for p in folder.iterdir():
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+
+
+_RUN_LOCK: asyncio.Lock | None = None
+
+
+def _run_lock() -> asyncio.Lock:
+    global _RUN_LOCK
+    if _RUN_LOCK is None:
+        _RUN_LOCK = asyncio.Lock()
+    return _RUN_LOCK
 
 
 def _run_blocking(cmd: list[str], code: str, timeout: int,
@@ -110,10 +216,21 @@ def make_tool(image: str) -> FunctionTool:
                               is_error=True)
         timeout = min(int(args.get("timeout_s") or DEFAULT_TIMEOUT), MAX_TIMEOUT)
         name = f"ca-sbx-{uuid.uuid4().hex[:12]}"
-        cmd = docker_cmd(image, Path(ctx.workspace), name)  # already absolute (settings)
-        # subprocess in a thread: works with any event loop (uvicorn on Windows may use
-        # a selector loop without subprocess support).
-        code, out, err = await asyncio.to_thread(_run_blocking, cmd, args["code"], timeout, name)
+        workspace = Path(ctx.workspace)  # already absolute (settings)
+        async with _run_lock():
+            staging = await asyncio.to_thread(_staging, workspace)
+            cmd = docker_cmd(image, workspace, name, staging)
+            try:
+                # subprocess in a thread: works with any event loop (uvicorn on Windows may
+                # use a selector loop without subprocess support).
+                code, out, err = await asyncio.to_thread(_run_blocking, cmd,
+                                                         args["code"] + EPILOGUE, timeout, name)
+                stem = f"{datetime.now():%Y%m%d-%H%M%S}-{name[-4:]}"
+                images, skipped = (
+                    (await asyncio.to_thread(collect_images, staging, workspace, stem))
+                    if code is not None else ([], []))
+            finally:
+                await asyncio.to_thread(_empty, staging)
         if code is None:
             return ToolResult(f"Код не завершился за {timeout} с и был остановлен", is_error=True)
         if code == 125 or "Unable to find image" in err or "Cannot connect to the Docker" in err:
@@ -123,6 +240,12 @@ def make_tool(image: str) -> FunctionTool:
             parts.append(f"stdout:\n{_clip(out)}")
         if err.strip():
             parts.append(f"stderr:\n{_clip(err)}")
+        if images:
+            links = "\n".join(f"![{Path(p).stem}](#file:{quote(p)})" for p in images)
+            parts.append("Графики сохранены. Вставь их в ответ пользователю ровно так, каждую "
+                         f"строку отдельно:\n{links}")
+        if skipped:
+            parts.append("Не взяты из /out: " + "; ".join(skipped))
         return ToolResult("\n\n".join(parts), is_error=code != 0)
 
     spec = ToolSpec(
@@ -130,7 +253,10 @@ def make_tool(image: str) -> FunctionTool:
         description=("Выполнить код Python в изолированной песочнице без доступа к сети. "
                      "Доступны numpy, pandas, scipy, matplotlib, openpyxl. Рабочая папка "
                      "смонтирована в /workspace только для чтения (это текущий каталог). "
-                     "Результат печатай через print(); возвращаются stdout и stderr."),
+                     "Результат печатай через print(); возвращаются stdout и stderr. "
+                     "Графики: рисуй matplotlib (подписи по-русски, заголовок, оси) — открытые "
+                     "фигуры сохраняются сами; или сохраняй PNG в /out. Картинки вернутся "
+                     "ссылками для вставки в ответ."),
         input_schema={"type": "object", "required": ["code"], "properties": {
             "code": {"type": "string", "minLength": 1, "maxLength": 20000},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT}}},

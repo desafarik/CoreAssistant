@@ -1,4 +1,5 @@
-"""Text out of documents given as bytes (mail attachments, Telegram files, web PDFs)."""
+"""Text out of documents given as bytes (mail attachments, Telegram files, web PDFs).
+Photos and scanned PDFs (no text layer) go through local OCR when it is installed."""
 
 import io
 import xml.etree.ElementTree as ET
@@ -110,13 +111,43 @@ def looks_textual(data: bytes) -> bool:
         return False
 
 
+def scan_text(data: bytes, kind: str, max_chars: int = MAX_CHARS) -> str:
+    """OCR of an image ("image") or a scanned PDF ("pdf"); raises UnsupportedDocument."""
+    from coreassistant.documents.ocr import NOTE, OcrUnavailable, engine
+
+    try:
+        text = engine().image_text(data) if kind == "image" else engine().pdf_text(data)
+    except OcrUnavailable as e:
+        what = "картинки" if kind == "image" else "сканы PDF (нет текстового слоя)"
+        raise UnsupportedDocument(f"{what} не читаются: распознавание недоступно — {e}") from e
+    except ValueError as e:
+        raise UnsupportedDocument(str(e)) from e
+    return f"{NOTE}\n\n{_cut(text, max_chars)}" if text.strip() else ""
+
+
+def is_image(name: str = "", ctype: str = "", data: bytes = b"") -> bool:
+    from coreassistant.documents.ocr import IMAGE_EXTENSIONS
+
+    head = data[:12]
+    return (PurePosixPath(name.lower()).suffix in IMAGE_EXTENSIONS
+            or ctype.lower().startswith("image/") and "svg" not in ctype.lower()
+            or head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n"
+            or head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
+
 def text_from_bytes(data: bytes, name: str = "", ctype: str = "",
-                    max_chars: int = MAX_CHARS) -> str:
-    """Text of a PDF, DOCX, HTML or plain-text document. Raises UnsupportedDocument."""
+                    max_chars: int = MAX_CHARS, ocr: bool = True) -> str:
+    """Text of a PDF, DOCX, HTML, plain-text document or (with OCR) an image or a scan.
+    Raises UnsupportedDocument. An empty result means the file has no text at all."""
     ext = PurePosixPath(name.lower()).suffix
     ctype = ctype.lower()
     if ext == ".pdf" or "pdf" in ctype or data[:5] == b"%PDF-":
-        return pdf_text(data, max_chars)
+        text = pdf_text(data, max_chars)
+        return text if text.strip() or not ocr else scan_text(data, "pdf", max_chars)
+    if is_image(name, ctype, data):
+        if not ocr:
+            raise UnsupportedDocument("картинки без распознавания не читаются")
+        return scan_text(data, "image", max_chars)
     if ext == ".docx" or "wordprocessingml" in ctype:
         return docx_text(data, max_chars)
     if ext in (".doc", ".xls", ".ppt") or "msword" in ctype:

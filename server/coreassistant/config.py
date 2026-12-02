@@ -92,6 +92,16 @@ class Settings(BaseSettings):
     voice_threads: int = 4
     ffmpeg: str = ""
 
+    # OCR (photos, scans): Tesseract from PATH or the standard Windows folder; accurate
+    # language data in <ocr_dir> (default <data_dir>/ocr), else Tesseract's own
+    ocr_enabled: bool = True
+    ocr_tesseract: str = ""
+    ocr_dir: Path | None = None
+    ocr_threads: int = 2
+
+    def resolved_ocr_dir(self) -> Path:
+        return (self.ocr_dir or self.data_dir / "ocr").resolve()
+
     def resolved_voice_dir(self) -> Path:
         return (self.voice_dir or self.data_dir / "voice").resolve()
 

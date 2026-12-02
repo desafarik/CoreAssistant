@@ -65,3 +65,13 @@ async def test_workspace_is_read_only(run, tmp_path):
 async def test_timeout_kills_container(run):
     res = await run("while True: pass", timeout_s=2)
     assert res.is_error and "не завершился" in res.content
+
+
+async def test_chart_is_saved_into_workspace(run, tmp_path):
+    r = await run("import matplotlib.pyplot as plt\nplt.bar(['Янв', 'Фев'], [3, 5])\n"
+                  "plt.title('Расходы')\nopen('/out/fake.png', 'w').write('<svg/>')\nprint('ok')")
+    assert not r.is_error and "![" in r.content and "(#file:charts/" in r.content
+    assert "fake.png: не PNG/JPEG" in r.content
+    [png] = list((tmp_path / "charts").iterdir())
+    assert png.read_bytes()[:4] == b"\x89PNG"
+    assert not list((tmp_path.parent / "sandbox-out").iterdir())  # staging emptied

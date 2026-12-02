@@ -23,9 +23,11 @@ from coreassistant.audit.log import AuditLog
 from coreassistant.config import Settings
 from coreassistant.db.engine import make_engine, make_sessionmaker
 from coreassistant.db.models import Base, MCPServer, Message
+from coreassistant.documents import ocr
 from coreassistant.events.bus import EventBus
 from coreassistant.integrations.gmail import Gmail, headers
 from coreassistant.integrations.google import Calendar, GoogleAccount
+from coreassistant.integrations.homeassistant import HomeAssistant
 from coreassistant.llm.gateway import Gateway
 from coreassistant.llm.setup import build_gateway
 from coreassistant.memory.context import MemoryContext
@@ -41,6 +43,7 @@ from coreassistant.tasks.automations import AutomationService, DigestService
 from coreassistant.tasks.service import TaskService
 from coreassistant.tools.builtin import (
     calendar_tools,
+    home_tools,
     mail_tools,
     memory_tools,
     monitor_tools,
@@ -91,6 +94,7 @@ class AppState:
     voice: VoiceEngine
     google: GoogleAccount
     monitors: MonitorService
+    home: HomeAssistant | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -166,7 +170,9 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     google = GoogleAccount(sessions, secrets, tz=tz)
     calendar = Calendar(google)
     gmail = Gmail(google)
-    for tool in calendar_tools.tools(calendar) + mail_tools.tools(gmail):
+    home = HomeAssistant(sessions, secrets, tz=tz)
+    for tool in (calendar_tools.tools(calendar) + mail_tools.tools(gmail)
+                 + home_tools.tools(home)):
         hub.register(tool)
     digest.calendar, digest.gmail = calendar, gmail
 
@@ -183,6 +189,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                               mail_search=mail_search)
     for tool in monitor_tools.tools(monitors):
         hub.register(tool)
+    if settings.ocr_enabled:
+        ocr.configure(settings.ocr_tesseract, settings.resolved_ocr_dir(), settings.ocr_threads)
     voice = VoiceEngine(settings.resolved_voice_dir(), ffmpeg=settings.ffmpeg,
                         threads=settings.voice_threads, asr_model=settings.voice_stt_model,
                         tts_model=settings.voice_tts_model, speed=settings.voice_speed,
@@ -200,7 +208,9 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                      automations, digest, jobs, worker, research, voice, google, monitors)
     state._tz_ref = tz_ref
     await config.load()
+    state.home = home
     await google.load()
+    await home.load()
     await config.apply(state)
     tz_ref["tz"] = config.current.timezone
 

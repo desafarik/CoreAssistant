@@ -16,8 +16,10 @@ from coreassistant.documents import (
     UnsupportedDocument,
     docx_text,
     file_link,
+    is_image,
     markdown_to_docx,
     pdf_text,
+    scan_text,
 )
 from coreassistant.tools.spec import FunctionTool, Risk, ToolContext, ToolResult, ToolSpec
 
@@ -71,10 +73,21 @@ def _size_hint(num_bytes: int) -> str:
 def read_pdf_text(path: str, max_chars: int = 100_000) -> str:
     try:
         text = pdf_text(path, max_chars)
+        if not text.strip():  # a scan: recognize it
+            with open(path, "rb") as f:
+                text = scan_text(f.read(), "pdf", max_chars)
     except UnsupportedDocument as e:
         return f"Ошибка: {e}"
-    return text if text.strip() else ("(в PDF нет текстового слоя — похоже на скан; "
-                                      "распознавание сканов пока не поддерживается)")
+    return text if text.strip() else "(в PDF нет текста — ни текстового слоя, ни распознаваемого)"
+
+
+def read_image_text(path: str, max_chars: int = 100_000) -> str:
+    try:
+        with open(path, "rb") as f:
+            text = scan_text(f.read(), "image", max_chars)
+    except UnsupportedDocument as e:
+        return f"Ошибка: {e}"
+    return text if text.strip() else "(на картинке не найден текст)"
 
 
 def read_docx_text(path: str, max_chars: int = 100_000) -> str:
@@ -139,6 +152,8 @@ def read_file(args: dict, ctx: ToolContext) -> str | ToolResult:
         return f"Файл: {path} (из PDF извлечён текст)\n```\n{read_pdf_text(target)}\n```"
     if ext == ".docx":
         return f"Файл: {path} (из DOCX извлечён текст)\n```\n{read_docx_text(target)}\n```"
+    if is_image(path):
+        return f"Файл: {path} (картинка, текст распознан)\n```\n{read_image_text(target)}\n```"
     if not is_text_file(target):
         return _err(f"Ошибка: '{path}' — бинарный или неподдерживаемый файл")
     with open(target, encoding="utf-8", errors="replace") as f:
@@ -328,7 +343,8 @@ SPECS: list[tuple[ToolSpec, object]] = [
                   "max_depth": {"type": "integer", "minimum": 1, "maximum": 10}}}),
      list_files),
     (ToolSpec(id="files.read", title="Прочитать файл", risk=Risk.READ,
-              description="Прочитать текстовый файл, PDF или DOCX из рабочей папки. Для больших "
+              description="Прочитать текстовый файл, PDF, DOCX или картинку (фото документа, "
+                          "скриншот — текст распознаётся) из рабочей папки. Для больших "
                           "файлов используй start_line/end_line (нумерация с 1).",
               input_schema={"type": "object", "required": ["path"], "properties": {
                   "path": _PATH, "start_line": {"type": "integer", "minimum": 1},

@@ -393,3 +393,5 @@ details.card > summary { cursor: pointer; font-weight: 600; }
   .print-area tr, .print-area li { break-inside: avoid; }
 }
 a.file-link { text-decoration: none; border-bottom: 1px dashed currentColor; }
+img.file-img { display: block; max-width: 100%; max-height: 480px; margin: 8px 0; border-radius: 8px;
+  background: #fff; border: 1px solid var(--border); cursor: pointer; min-height: 40px; }

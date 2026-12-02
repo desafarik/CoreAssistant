@@ -26,6 +26,9 @@ dependencies = [
 [project.optional-dependencies]
 # Local speech (stage 5). 2.x dropped the built-in espeak-ng that Piper voices need.
 voice = ["sherpa-onnx>=1.13.8,<2"]
+# OCR (photos, scanned PDFs): plus the tesseract program with Russian data
+# (Linux: apt install tesseract-ocr tesseract-ocr-rus)
+ocr = ["pillow>=13,<14", "pypdfium2>=5.15,<6"]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

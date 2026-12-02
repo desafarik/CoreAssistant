@@ -2,6 +2,7 @@ import io
 import uuid
 import xml.dom.minidom
 import zipfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -135,7 +136,7 @@ def test_write_docx_tool(tmp_path):
     [read] = [t for t in file_tools.tools() if t.spec.id == "files.read"]
     (tmp_path / "scan.pdf").write_bytes(make_pdf())
     r = asyncio.run(read.invoke({"path": "scan.pdf"}, ctx))
-    assert "нет текстового слоя" in r.content
+    assert "(в PDF нет текста" in r.content or "не читаются" in r.content
 
 
 async def test_fetch_pdf(monkeypatch):
@@ -210,7 +211,137 @@ async def test_telegram_documents_both_ways(bot, tmp_path):  # noqa: F811
     docs = [p for m, p in bot.api.calls if m == "sendDocument"]
     assert len(docs) == 1 and docs[0]["chat_id"] == 42
 
-    await bot.handle({"message": {"chat": {"id": 42}, "photo": [{"file_id": "P"}]}})
-    assert "Картинки" in bot.api.sent()[-1]["text"]
+    await bot.handle({"message": {"chat": {"id": 42}, "photo": [
+        {"file_id": "small", "file_unique_id": "s", "file_size": 900},
+        {"file_id": "big", "file_unique_id": "AbC", "file_size": 90000}]}})
+    assert (tmp_path / "uploads" / "photo-AbC.jpg").is_file()
+    assert asked[-1].startswith("Посмотри это фото") and asked[-1].endswith(
+        "Файл: uploads/photo-AbC.jpg")
+    assert [p["file_id"] for m, p in bot.api.calls if m == "getFile"][-1] == "big"
     await bot.handle({"message": {"chat": {"id": 7}, "document": {"file_id": "F2"}}})
-    assert len(asked) == 1  # strangers are ignored
+    assert len(asked) == 2  # strangers are ignored
+
+
+class FakeOcr:
+    def __init__(self, ok=True):
+        self.ok, self.calls = ok, []
+
+    def image_text(self, data):
+        return self._go("image")
+
+    def pdf_text(self, data):
+        return self._go("pdf")
+
+    def _go(self, kind):
+        from coreassistant.documents.ocr import OcrUnavailable
+
+        self.calls.append(kind)
+        if not self.ok:
+            raise OcrUnavailable("Tesseract не найден")
+        return f"[стр. 1]\nСчёт 1245 ({kind})" if kind == "pdf" else "Счёт 1245"
+
+
+def png_bytes() -> bytes:
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 20), "white").save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_ocr_routing(monkeypatch, tmp_path):
+    from coreassistant.documents import is_image, ocr
+    from coreassistant.documents.ocr import NOTE
+
+    fake = FakeOcr()
+    monkeypatch.setattr(ocr, "_engine", fake)
+    png = png_bytes()
+    assert is_image("x.JPG") and is_image(data=png) and is_image(ctype="image/webp")
+    assert not is_image("x.svg", "image/svg+xml") and not is_image("a.txt", data=b"hi")
+    assert text_from_bytes(png, "photo") == f"{NOTE}\n\nСчёт 1245"
+    assert "Счёт 1245 (pdf)" in text_from_bytes(make_pdf(), "scan.pdf")  # no text layer
+    assert "Invoice" in text_from_bytes(make_pdf("Invoice"), "a.pdf")  # text layer: no OCR
+    assert fake.calls == ["image", "pdf"]
+    with pytest.raises(UnsupportedDocument):
+        text_from_bytes(png, "p.png", ocr=False)
+
+    monkeypatch.setattr(ocr, "_engine", FakeOcr(ok=False))
+    with pytest.raises(UnsupportedDocument, match="распознавание недоступно"):
+        text_from_bytes(png, "p.png")
+
+    monkeypatch.setattr(ocr, "_engine", fake)
+    [read] = [t for t in file_tools.tools() if t.spec.id == "files.read"]
+    (tmp_path / "check.png").write_bytes(png)
+    import asyncio
+
+    ctx = ToolContext(run_id=None, principal="secretary", workspace=tmp_path)
+    r = asyncio.run(read.invoke({"path": "check.png"}, ctx))
+    assert "текст распознан" in r.content and "Счёт 1245" in r.content
+
+
+def test_ocr_status_when_missing(tmp_path):
+    from coreassistant.documents.ocr import Ocr
+
+    st = Ocr(tesseract=str(tmp_path / "nope.exe"), data_dir=tmp_path).status()
+    assert st["available"] in (True, False) and ("error" in st)
+
+
+def _font():
+    for f in ("C:/Windows/Fonts/arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if Path(f).is_file():
+            return f
+    return None
+
+
+def test_real_tesseract_reads_russian():
+    """Runs only where Tesseract with Russian data is installed (dev box, server)."""
+    from coreassistant.documents.ocr import Ocr
+
+    pytest.importorskip("PIL")
+    root = Path(__file__).resolve().parents[1]
+    eng = Ocr(data_dir=root / "data" / "ocr")
+    if not eng.available or not _font():
+        pytest.skip(f"OCR недоступен: {eng.status()['error'] or 'нет шрифта'}")
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (900, 200), "white")
+    d = ImageDraw.Draw(img)
+    f = ImageFont.truetype(_font(), 34)
+    d.text((30, 30), "Счёт № 1245 от 3 декабря 2026 г.", fill="black", font=f)
+    d.text((30, 100), "Итого к оплате: 12 450,00 руб.", fill="black", font=f)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG")
+    text = eng.image_text(buf.getvalue())
+    assert "Счёт № 1245" in text and "12 450,00" in text
+    pdf = io.BytesIO()
+    img.save(pdf, "PDF", resolution=100)
+    assert "Итого к оплате" in eng.pdf_text(pdf.getvalue())
+
+
+async def test_telegram_sends_charts_as_photos(bot, tmp_path):  # noqa: F811
+    from coreassistant.db.models import Message
+
+    await bot.set_token(TOKEN)
+    bot.link = {"chat_id": 42}
+    bot.workspace = tmp_path
+    (tmp_path / "charts").mkdir()
+    (tmp_path / "charts" / "c-1.png").write_bytes(b"\x89PNG\r\n\x1a\n0000")
+
+    class Acc:
+        run_id = uuid.uuid4()
+
+    class Manager:
+        tasks = {}
+
+        async def submit(self, chat_id, text, _):
+            async with bot.sessions.begin() as s:
+                s.add(Message(chat_id=chat_id, role="assistant", run_id=Acc.run_id,
+                              content="Рост в марте:\n![c-1](#file:charts/c-1.png)"))
+            return Acc()
+
+    bot.manager = Manager()
+    await bot._chat("нарисуй")
+    assert bot.api.sent()[-1]["text"] == "Рост в марте:\n🖼 график"
+    assert [m for m, _ in bot.api.calls].count("sendPhoto") == 1
+    assert "sendDocument" not in [m for m, _ in bot.api.calls]

@@ -3,6 +3,7 @@
 Every endpoint requires a device with role 'admin'.
 """
 
+import asyncio
 import os
 import platform
 import sys
@@ -21,6 +22,7 @@ from coreassistant.api.deps import AdminDevice, State
 from coreassistant.api.rest.approvals import actor
 from coreassistant.auth.tokens import ROLES, create_device
 from coreassistant.db.models import Chat, Device, LLMCall, Message, Run, RunEvent
+from coreassistant.documents import ocr
 from coreassistant.llm.types import CallContext, LLMError, ProviderError
 from coreassistant.tools.builtin.python_sandbox import sandbox_status
 
@@ -353,6 +355,8 @@ async def system(state: State, _: AdminDevice):
         "kill_switch": state.config.current.kill_switch,
         "active_runs": active,
         "sandbox": await sandbox_status(state.settings.sandbox_image),
+        "ocr": (await asyncio.to_thread(ocr.engine().status)) if state.settings.ocr_enabled
+        else {"available": False, "error": "выключено настройкой CA_OCR_ENABLED"},
         "mcp": {slug: c.status for slug, c in state.mcp.conns.items()},
         "approvals_pending": len(await state.approvals.list("pending")),
         "master_key_file": str(state.secrets.key_file),
