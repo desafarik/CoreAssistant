@@ -1,0 +1,31 @@
+# Development stack. Stage 1: database only.
+# api / worker / voice services are added as their stages land (docs/ARCHITECTURE.md, part F).
+#
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+
+# Explicit project name: the default would be the folder name ("deploy"), which collides
+# with other projects' compose stacks on the same Docker host.
+name: coreassistant
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-coreassistant}
+      POSTGRES_USER: ${POSTGRES_USER:-coreassistant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    ports:
+      # Localhost only: the server is never exposed publicly (ADR-001).
+      # Not 5432 by default: that port is often taken by other local Postgres instances.
+      - "127.0.0.1:${POSTGRES_PORT:-5440}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

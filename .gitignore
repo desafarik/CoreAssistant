@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Local config and secrets — never commit
+.env
+deploy/.env
+deploy/secrets/
+*.key
+
+# Data
+data/
+*.db
+*.sqlite
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Android (added at stage 1)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

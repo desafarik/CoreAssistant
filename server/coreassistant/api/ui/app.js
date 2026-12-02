@@ -1,0 +1,1741 @@
+// CoreAssistant panel: client (chats, own usage) + administration.
+// Plain JS, no build step, no third-party code (strict CSP: script-src 'self').
+"use strict";
+
+const TOKEN_KEY = "coreassistant.token";
+const TOOL_NAMES = {
+  "files.list": "Список файлов", "files.read": "Чтение файла", "files.write": "Запись файла",
+  "files.append": "Дописать в файл", "files.mkdir": "Создать папку",
+  "files.search": "Поиск по файлам", "files.info": "Информация о файле",
+  "web.search": "Поиск в интернете", "web.fetch": "Чтение страницы",
+  "files.delete": "Удалить в корзину", "files.move": "Переместить", "files.copy": "Копировать файл",
+  "python.run": "Выполнить Python",
+  "memory.search": "Поиск в памяти", "memory.remember": "Запомнить", "memory.forget": "Забыть",
+  "tasks.create": "Создать задачу", "tasks.list": "Список задач", "tasks.update": "Изменить задачу",
+  "automations.create": "Создать автоматизацию", "automations.list": "Список автоматизаций",
+};
+const toolName = (id) => TOOL_NAMES[id] || (id?.startsWith("mcp.") ? `MCP · ${id.split(".").slice(1).join(" › ")}` : id);
+const TOOL_STATUS = {
+  started: "выполняется…", done: "готово", failed: "ошибка", denied: "запрещено",
+  needs_approval: "нужно подтверждение", allowed: "разрешено", running: "выполняется",
+  succeeded: "готово", awaiting_approval: "ждёт вашего решения", rejected: "отклонено",
+  expired: "не подтверждено вовремя", approved: "разрешено", pending: "ждёт решения",
+  cancelled: "отменено",
+};
+const RUN_STATUS = {
+  queued: "в очереди", running: "выполняется", succeeded: "готово", failed: "ошибка",
+  cancelled: "остановлен", awaiting_approval: "ждёт подтверждения",
+};
+const RUN_PILL = { succeeded: "ok", failed: "err", cancelled: "warn", running: "info", queued: "info", awaiting_approval: "warn" };
+const RISK = ["L0 · чтение", "L1 · черновики", "L2 · обратимые", "L3 · подтверждение", "L4 · запрещено автономно"];
+const PRINCIPALS = { secretary: "Секретарь (чат)", research: "Исследования" };
+const ACCESS = { auto: ["авто", "ok"], approval: ["с подтверждением", "warn"], none: ["нет доступа", ""], disabled: ["выключен", "err"] };
+
+const S = {
+  token: null, me: null, chats: [], chatId: null, view: "chat", ws: null, wsSeq: 0, retry: 0,
+  runs: new Map(), activeByChat: new Map(), config: null, defaults: null, catalog: null,
+  rolesDraft: null, grantsDraft: null, runsOffset: 0, chatFilter: "",
+};
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get() { try { return localStorage.getItem(TOKEN_KEY); } catch { return null; } },
+  set(v) { try { localStorage.setItem(TOKEN_KEY, v); } catch { /* private mode */ } },
+  del() { try { localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ } },
+};
+
+// ---------------------------------------------------------------- helpers
+function el(tag, attrs = {}, ...children) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") n.className = v;
+    else if (k === "value") n.value = v;
+    else if (k === "checked") n.checked = !!v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) n.append(c);
+  return n;
+}
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function renderMarkdown(src) {
+  const parts = String(src).split(/```/);
+  return parts.map((part, i) => {
+    if (i % 2 === 1) {
+      const body = part.replace(/^[\w+-]*\n/, "").replace(/\n$/, "");
+      return `<pre><code>${esc(body)}</code></pre>`;
+    }
+    if (i > 0) part = part.replace(/^\n/, "");
+    if (i < parts.length - 1) part = part.replace(/\n$/, "");
+    let h = esc(part);
+    h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    h = h.replace(/^#{1,6} (.+)$/gm, "<strong>$1</strong>");
+    h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    h = h.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g,
+      '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+    return h;
+  }).join("");
+}
+
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+}
+const fmtDT = (iso) => (iso ? new Date(iso).toLocaleString("ru-RU", {
+  day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—");
+const money = (v, d = 4) => `$${Number(v || 0).toFixed(d)}`;
+const num = (v) => Number(v || 0).toLocaleString("ru-RU");
+const fmtMs = (v) => (v == null ? "—" : v < 1000 ? `${v} мс` : `${(v / 1000).toFixed(1)} с`);
+const bytes = (v) => (v < 1024 ? `${v} Б` : v < 1048576 ? `${(v / 1024).toFixed(1)} КБ`
+  : v < 1073741824 ? `${(v / 1048576).toFixed(1)} МБ` : `${(v / 1073741824).toFixed(2)} ГБ`);
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
+  : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const pill = (text, kind = "") => el("span", { class: `pill ${kind}` }, text);
+
+function toast(message, isError = false) {
+  const t = el("div", { class: `toast ${isError ? "err" : ""}` }, message);
+  $("toasts").append(t);
+  setTimeout(() => t.remove(), isError ? 7000 : 3500);
+}
+
+async function api(path, opts = {}) {
+  let resp;
+  try {
+    resp = await fetch(path, {
+      ...opts,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${S.token}`,
+        ...(opts.headers || {}) },
+    });
+  } catch {
+    // fetch() rejects only on network failure: the server is down or unreachable.
+    throw new Error(`Нет связи с сервером ${location.host}: он не запущен, перезапускается или недоступен по сети. Ничего не сохранено.`);
+  }
+  if (resp.status === 401) { logout("Токен недействителен или отозван."); throw new Error("401"); }
+  if (!resp.ok) {
+    let detail = await resp.text();
+    try { detail = JSON.parse(detail).detail ?? detail; } catch { /* plain text */ }
+    const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    err.status = resp.status;
+    throw err;
+  }
+  return resp.status === 204 ? null : resp.json();
+}
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+const put = (path, body) => api(path, { method: "PUT", body: JSON.stringify(body ?? {}) });
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast("Скопировано"); }
+  catch { toast("Не удалось скопировать — выделите текст вручную", true); }
+}
+
+// ---------------------------------------------------------------- auth
+async function login(token) {
+  S.token = token;
+  await loadMe();
+  store.set(token);
+  $("login").hidden = true;
+  $("app").hidden = false;
+  connectWs();
+  await loadChats();
+  const fromHash = location.hash.slice(1);
+  const view = VIEWS[fromHash] && (!VIEWS[fromHash].admin || S.me.role === "admin") ? fromHash : "chat";
+  setView(view);
+  if (view === "chat" && S.chats.length) openChat(S.chats[0].id);
+}
+
+async function loadMe() {
+  S.me = await api("/api/v1/me");
+  document.body.classList.toggle("is-admin", S.me.role === "admin");
+  $("whoami").textContent = `${S.me.name} · ${S.me.role === "admin" ? "администратор" : "пользователь"}`;
+  $("kill-banner").hidden = !S.me.kill_switch;
+  refreshInboxBadge();
+}
+
+async function refreshMemoryBadge() {
+  try {
+    const n = (await api("/api/v1/memory/stats")).by_status.candidate || 0;
+    $("memory-badge").hidden = !n;
+    $("memory-badge").textContent = String(n);
+  } catch { /* best-effort */ }
+}
+
+async function refreshInboxBadge() {
+  refreshMemoryBadge();
+  refreshTasksBadge();
+  refreshNotifBadge();
+  try {
+    const n = (await api("/api/v1/approvals?status=pending")).length;
+    $("inbox-badge").hidden = !n;
+    $("inbox-badge").textContent = String(n);
+    if (S.view === "inbox") loadInbox();
+  } catch { /* badge is best-effort */ }
+}
+
+function logout(message) {
+  store.del();
+  S.token = null;
+  if (S.ws) { S.ws.onclose = null; S.ws.close(); S.ws = null; }
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("login-error").hidden = !message;
+  $("login-error").textContent = message || "";
+}
+
+// ---------------------------------------------------------------- views / routing
+const VIEWS = {
+  chat: { title: "Чаты", load: () => {} },
+  inbox: { title: "Входящие — подтверждения", load: () => loadInbox() },
+  memory: { title: "Память", load: () => loadMemory() },
+  tasks: { title: "Задачи", load: () => loadTasks() },
+  notifications: { title: "Уведомления", load: () => loadNotifications() },
+  automations: { title: "Автоматизации", admin: true, load: () => loadAutomations() },
+  usage: { title: "Мои расходы", load: () => loadUsage() },
+  mcp: { title: "Расширения (MCP)", admin: true, load: () => loadMcp() },
+  audit: { title: "Журнал действий", admin: true, load: () => { S.auditBefore = null; loadAudit(); } },
+  dashboard: { title: "Обзор", admin: true, load: () => loadDashboard() },
+  runs: { title: "Ходы выполнения", admin: true, load: () => { S.runsOffset = 0; loadRuns(); } },
+  models: { title: "Модели и ключи", admin: true, load: () => loadModels() },
+  tools: { title: "Инструменты и права", admin: true, load: () => loadTools() },
+  behavior: { title: "Поведение и лимиты", admin: true, load: () => loadBehavior() },
+  devices: { title: "Устройства", admin: true, load: () => loadDevices() },
+  system: { title: "Система", admin: true, load: () => loadSystem() },
+};
+
+function setView(view) {
+  S.view = view;
+  for (const name of Object.keys(VIEWS)) $(`view-${name}`).hidden = name !== view;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  if (location.hash.slice(1) !== view) history.replaceState(null, "", `#${view}`);
+  $("topbar-actions").replaceChildren();
+  if (view === "chat") chatHeader();
+  else $("title").textContent = VIEWS[view].title;
+  Promise.resolve(VIEWS[view].load()).catch((e) => { if (e.message !== "401") toast(e.message, true); });
+  $("nav").classList.remove("open");
+}
+
+function topAction(label, onclick, cls = "ghost") {
+  $("topbar-actions").append(el("button", { class: `${cls} small`, onclick }, label));
+}
+
+// ---------------------------------------------------------------- chats (client)
+async function loadChats() {
+  S.chats = await api("/api/v1/chats?limit=200");
+  renderChatList();
+  if (S.view === "chat") chatHeader();
+}
+
+function renderChatList() {
+  const q = S.chatFilter.toLowerCase();
+  $("chat-list").replaceChildren(...S.chats.filter((c) => !q || c.title.toLowerCase().includes(q))
+    .map((c) => el("li", { class: c.id === S.chatId ? "active" : "", title: c.title,
+      onclick: () => openChat(c.id) }, c.title,
+    el("span", { class: "when" }, fmtTime(c.updated_at) + (S.activeByChat.has(c.id) ? " · отвечает…" : "")))));
+}
+
+function chatHeader() {
+  const chat = S.chats.find((c) => c.id === S.chatId);
+  $("title").textContent = chat ? chat.title : "Чаты";
+  $("topbar-actions").replaceChildren();
+  if (!chat) return;
+  topAction("Переименовать", renameChat);
+  topAction("Удалить", deleteChat);
+}
+
+async function renameChat() {
+  const chat = S.chats.find((c) => c.id === S.chatId);
+  const title = prompt("Новое название чата", chat?.title || "");
+  if (!title || !title.trim()) return;
+  await api(`/api/v1/chats/${S.chatId}`, { method: "PATCH", body: JSON.stringify({ title: title.trim() }) });
+  await loadChats();
+}
+
+async function deleteChat() {
+  if (!confirm("Удалить чат со всей историей? Расходы останутся в статистике.")) return;
+  await api(`/api/v1/chats/${S.chatId}`, { method: "DELETE" });
+  S.chatId = null;
+  $("messages").replaceChildren(el("div", { class: "empty" }, "Чат удалён."));
+  await loadChats();
+  toast("Чат удалён");
+}
+
+async function newChat() {
+  const chat = await post("/api/v1/chats", {});
+  S.chats.unshift(chat);
+  if (S.view !== "chat") setView("chat");
+  await openChat(chat.id);
+  $("input").focus();
+}
+
+async function openChat(chatId) {
+  S.chatId = chatId;
+  renderChatList();
+  chatHeader();
+  const box = $("messages");
+  box.replaceChildren(el("div", { class: "empty" }, "Загрузка…"));
+  const msgs = await api(`/api/v1/chats/${chatId}/messages?limit=200`);
+  if (S.chatId !== chatId) return;
+  box.replaceChildren();
+  if (!msgs.length) box.append(el("div", { class: "empty" }, "Напишите первое сообщение."));
+  for (const m of msgs) box.append(m.role === "user" ? userBubble(m.content) : savedAssistant(m));
+  const runId = S.activeByChat.get(chatId);
+  if (runId) {
+    S.runs.delete(runId);
+    for (const ev of await api(`/api/v1/runs/${runId}/events`)) handleEvent(ev);
+  }
+  updateComposer();
+  scrollDown(true);
+}
+
+const userBubble = (text) => el("div", { class: "msg user" }, el("div", { class: "body" }, text));
+
+function savedAssistant(m) {
+  const chips = (m.meta?.tool_calls || []).map((t) => el("span", { class: "pill" },
+    `${toolName(t.tool)}: ${TOOL_STATUS[t.status] || t.status}`));
+  const body = el("div", { class: "body" });
+  body.innerHTML = renderMarkdown(m.content);
+  return el("div", { class: "msg assistant" },
+    chips.length ? el("div", { class: "chips" }, chips) : null, body,
+    el("div", { class: "foot" }, el("span", {}, fmtTime(m.created_at)),
+      m.meta?.interrupted ? el("span", {}, `[${RUN_STATUS[m.meta.interrupted] || m.meta.interrupted}]`) : null,
+      m.run_id ? el("button", { class: "ghost", onclick: () => openRun(m.run_id) }, "детали") : null));
+}
+
+async function send(ev) {
+  ev?.preventDefault();
+  const input = $("input");
+  const text = input.value.trim();
+  if (!text || !S.chatId || S.activeByChat.has(S.chatId)) return;
+  input.value = "";
+  autoGrow();
+  const box = $("messages");
+  box.querySelector(".empty")?.remove();
+  box.append(userBubble(text));
+  scrollDown(true);
+  $("send").disabled = true;
+  try {
+    const acc = await post(`/api/v1/chats/${S.chatId}/messages`, { text, client_msg_id: uuid() });
+    S.activeByChat.set(S.chatId, acc.run_id);
+    runView(acc.run_id, S.chatId);
+  } catch (e) {
+    box.append(el("div", { class: "msg assistant" }, el("div", { class: "err" }, `Не отправлено: ${e.message}`)));
+    if (e.status === 423) loadMe();
+  }
+  updateComposer();
+}
+
+async function cancelRun(runId = S.activeByChat.get(S.chatId)) {
+  if (runId) await post(`/api/v1/runs/${runId}/cancel`);
+}
+
+function updateComposer() {
+  const busy = S.activeByChat.has(S.chatId);
+  $("send").disabled = busy || !S.chatId;
+  $("cancel").hidden = !busy;
+}
+
+function runView(runId, chatId) {
+  let r = S.runs.get(runId);
+  if (r) return r;
+  const body = el("div", { class: "body typing" });
+  const tools = el("div", { class: "tools" });
+  const foot = el("div", { class: "foot" });
+  const node = el("div", { class: "msg assistant" }, tools, body, foot);
+  r = { chatId, node, body, tools, foot, text: "", toolEls: new Map(), lastSeq: 0 };
+  S.runs.set(runId, r);
+  if (chatId === S.chatId) {
+    $("messages").querySelector(".empty")?.remove();
+    $("messages").append(node);
+  }
+  return r;
+}
+
+function handleEvent(ev) {
+  if (!ev || !ev.run_id) return;
+  S.wsSeq = Math.max(S.wsSeq, ev.seq || 0);
+  if (ev.type === "notification") { onNotification(ev.data || {}); return; }
+  const chatId = ev.chat_id;
+  if (ev.type === "run_started") S.activeByChat.set(chatId, ev.run_id);
+  if (ev.type === "run_finished") S.activeByChat.delete(chatId);
+  if (ev.type === "approval_required" && !ev.replay) {
+    refreshInboxBadge();
+    if (chatId !== S.chatId || S.view !== "chat") toast(`Нужно подтверждение: ${toolName(ev.data.tool)} — откройте «Входящие»`);
+  }
+  if (ev.type === "approval_resolved") refreshInboxBadge();
+  if (chatId !== S.chatId || S.view !== "chat") {
+    if (ev.type === "run_started" || ev.type === "run_finished") loadChats();
+    return;
+  }
+  const r = runView(ev.run_id, chatId);
+  if (ev.seq && ev.seq <= r.lastSeq) return;
+  r.lastSeq = ev.seq || r.lastSeq;
+  const d = ev.data || {};
+  const near = isNearBottom();
+  switch (ev.type) {
+    case "token": r.text += d.text; r.body.innerHTML = renderMarkdown(r.text); break;
+    case "tool_call": toolCard(r, d); break;
+    case "error": r.node.append(el("div", { class: "err" }, d.message)); break;
+    case "run_finished": {
+      r.body.classList.remove("typing");
+      const u = d.usage || {};
+      r.foot.replaceChildren(el("span", {}, RUN_STATUS[d.status] || d.status),
+        el("span", {}, `${u.llm_calls || 0} вызов(а) LLM · ${money(u.cost_usd)}`),
+        el("button", { class: "ghost", onclick: () => openRun(ev.run_id) }, "детали"));
+      if (!r.text && d.status !== "succeeded") r.body.textContent = "—";
+      loadChats();
+      break;
+    }
+    default: break;
+  }
+  updateComposer();
+  if (near) scrollDown();
+}
+
+function toolCard(r, d) {
+  let t = r.toolEls.get(d.call_id);
+  if (!t) {
+    const st = el("span", { class: "st" });
+    const pre = el("pre");
+    const actions = el("div", { class: "actions", hidden: true });
+    const details = el("details", { class: "tool" },
+      el("summary", {}, el("span", {}, toolName(d.tool)), st), actions, pre);
+    t = { st, pre, actions, details, args: d.args || "" };
+    r.toolEls.set(d.call_id, t);
+    r.tools.append(details);
+  }
+  if (d.args) t.args = d.args;
+  t.st.className = `st ${d.status === "awaiting_approval" ? "needs_approval" : d.status}`;
+  t.st.textContent = TOOL_STATUS[d.status] || d.status;
+  t.pre.textContent = [t.args && `Аргументы: ${t.args}`, d.reason && `Причина: ${d.reason}`,
+    d.result && `Результат:\n${d.result}`].filter(Boolean).join("\n\n");
+  if (d.status === "awaiting_approval" && d.approval_id) {
+    t.details.open = true;
+    const decide = async (approve) => {
+      try {
+        await post(`/api/v1/approvals/${d.approval_id}`, { decision: approve ? "approve" : "reject" });
+        t.actions.hidden = true;
+      } catch (e) { toast(e.message, true); }
+    };
+    t.actions.replaceChildren(
+      el("span", { class: "small" }, `Требуется ваше решение: ${d.reason || ""}`),
+      el("button", { class: "primary small", onclick: () => decide(true) }, "Разрешить"),
+      el("button", { class: "ghost small", onclick: () => decide(false) }, "Отклонить"),
+      el("button", { class: "ghost small", onclick: () => setView("inbox") }, "Изменить аргументы…"));
+    t.actions.hidden = false;
+  } else {
+    t.actions.hidden = true;
+  }
+}
+
+// ---------------------------------------------------------------- client usage
+async function loadUsage() {
+  const u = await api(`/api/v1/usage?days=${$("usage-days").value}`);
+  const pct = u.daily_limit_usd ? Math.min(100, (u.today_cost_usd / u.daily_limit_usd) * 100) : 0;
+  const fill = el("div");
+  fill.style.width = `${pct}%`;
+  $("usage-today").replaceChildren(
+    el("div", {}, el("strong", {}, `Сегодня: ${money(u.today_cost_usd)}`),
+      el("span", { class: "muted" }, ` из дневного лимита ${money(u.daily_limit_usd, 2)}`)),
+    el("div", { class: `bar ${pct >= 100 ? "over" : ""}` }, fill),
+    el("div", { class: "muted period" }, `За период: ${money(u.total_cost_usd)}`));
+  const rows = u.items.map((i) => el("tr", {}, el("td", {}, i.role), el("td", { class: "mono" }, i.model),
+    el("td", { class: "num" }, num(i.calls)),
+    el("td", { class: "num" }, `${num(i.prompt_tokens)} / ${num(i.completion_tokens)}`),
+    el("td", { class: "num" }, money(i.cost_usd))));
+  $("usage-rows").replaceChildren(...(rows.length ? rows
+    : [el("tr", {}, el("td", { colspan: "5", class: "muted" }, "Вызовов не было."))]));
+}
+
+// ---------------------------------------------------------------- dashboard
+function barChart(series, key, { money: isMoney = false } = {}) {
+  const NS = "http://www.w3.org/2000/svg";
+  const W = 760, H = 190, padL = 46, padB = 22, padT = 8;
+  const max = Math.max(...series.map((s) => s[key]), isMoney ? 0.0001 : 1);
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("class", "chart");
+  svg.setAttribute("preserveAspectRatio", "none");
+  const mk = (tag, attrs, text) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text !== undefined) n.textContent = text;
+    svg.append(n);
+    return n;
+  };
+  const plotW = W - padL - 6, plotH = H - padB - padT;
+  for (const f of [0, 0.5, 1]) {
+    const y = padT + plotH * (1 - f);
+    mk("line", { x1: padL, x2: W - 6, y1: y, y2: y, class: "axis" });
+    mk("text", { x: padL - 6, y: y + 3, "text-anchor": "end" },
+      isMoney ? `$${(max * f).toFixed(max * f >= 1 ? 2 : 3)}` : Math.round(max * f));
+  }
+  const step = plotW / series.length;
+  const bw = Math.max(2, Math.min(40, step * 0.7));
+  const every = Math.ceil(series.length / 10);
+  series.forEach((s, i) => {
+    const h = (s[key] / max) * plotH;
+    const x = padL + i * step + (step - bw) / 2;
+    const rect = mk("rect", { x, y: padT + plotH - h, width: bw, height: Math.max(h, 0), class: "b", rx: 2 });
+    const label = new Date(`${s.date}T00:00:00`).toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+    const t = document.createElementNS(NS, "title");
+    t.textContent = `${label}: ${isMoney ? money(s[key]) : num(s[key])}` +
+      ` · вызовов ${s.llm_calls}, ходов ${s.runs}, ошибок ${s.errors}`;
+    rect.append(t);
+    if (s.errors) mk("rect", { x, y: padT + plotH + 2, width: bw, height: 3, class: "e" });
+    if (i % every === 0) mk("text", { x: x + bw / 2, y: H - 6, "text-anchor": "middle" }, label);
+  });
+  return svg;
+}
+
+async function loadDashboard() {
+  const root = $("dashboard");
+  const days = S.dashDays || 7;
+  const sel = el("select", { class: "input inline", onchange: (e) => { S.dashDays = +e.target.value; loadDashboard(); } },
+    [1, 7, 30, 90].map((d) => el("option", { value: d, selected: d === days }, d === 1 ? "сегодня" : `${d} дней`)));
+  topActionOnce("Обновить", loadDashboard);
+  const st = await api(`/api/v1/admin/stats?days=${days}`);
+  const t = st.totals;
+  const kpi = (l, v, s) => el("div", { class: "kpi" }, el("div", { class: "l" }, l), el("div", { class: "v" }, v), s ? el("div", { class: "s" }, s) : null);
+  const metric = S.dashMetric || "cost_usd";
+  const metricSel = el("select", { class: "input", onchange: (e) => { S.dashMetric = e.target.value; loadDashboard(); } },
+    [["cost_usd", "Стоимость"], ["llm_calls", "Вызовы LLM"], ["runs", "Ходы"]].map(([v, l]) => el("option", { value: v, selected: v === metric }, l)));
+
+  const statusChips = Object.entries(st.runs_by_status).map(([k, v]) => pill(`${RUN_STATUS[k] || k}: ${v}`, RUN_PILL[k] || ""));
+  const modelRows = st.by_model.map((m) => el("tr", {},
+    el("td", {}, m.role), el("td", { class: "mono" }, m.model), el("td", { class: "num" }, num(m.calls)),
+    el("td", { class: "num" }, m.errors ? pill(String(m.errors), "err") : "0"),
+    el("td", { class: "num" }, `${num(m.prompt_tokens)} / ${num(m.completion_tokens)}`),
+    el("td", { class: "num" }, fmtMs(m.ttft_p50_ms)), el("td", { class: "num" }, money(m.cost_usd))));
+  const toolRows = st.tools.map((x) => el("tr", {}, el("td", {}, toolName(x.tool), " ", el("span", { class: "muted mono" }, x.tool)),
+    el("td", { class: "num" }, num(x.total)), el("td", { class: "num" }, num(x.done || 0)),
+    el("td", { class: "num" }, num(x.failed || 0)), el("td", { class: "num" }, num((x.needs_approval || 0) + (x.denied || 0)))));
+  const errors = st.recent_errors.map((e) => el("div", { class: "item" },
+    el("div", { class: "muted small" }, `${fmtDT(e.at)} · ${e.source}`), e.message,
+    e.run_id ? el("div", {}, el("button", { class: "ghost small", onclick: () => openRun(e.run_id) }, "детали хода")) : null));
+
+  root.replaceChildren(
+    el("div", { class: "row" }, el("label", {}, "Период", sel)),
+    el("div", { class: "kpis" },
+      kpi("Потрачено", money(t.cost_usd), `в среднем ${money(t.avg_run_cost_usd)} за ход`),
+      kpi("Ходы", num(t.runs), t.runs_tainted ? `${t.runs_tainted} с недоверенным контентом` : "без недоверенного контента"),
+      kpi("Вызовы LLM", num(t.llm_calls), t.llm_errors ? `ошибок: ${t.llm_errors}` : "без ошибок"),
+      kpi("Токены", num(t.prompt_tokens + t.completion_tokens), `вход ${num(t.prompt_tokens)} · выход ${num(t.completion_tokens)}`),
+      kpi("Первый токен", fmtMs(t.ttft_p50_ms), `p95: ${fmtMs(t.ttft_p95_ms)}`),
+      kpi("Длительность хода", fmtMs(t.run_duration_p50_ms), "медиана"),
+      kpi("Сообщения", num(t.messages), `всего чатов: ${num(t.chats_total)}`)),
+    el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "По дням"), metricSel),
+      barChart(st.series, metric, { money: metric === "cost_usd" }),
+      el("div", { class: "legend" }, el("span", {}, el("i"), "значение (наведите на столбец)"), el("span", {}, el("i", { class: "e" }), "были ошибки"))),
+    el("div", { class: "card" }, el("h3", {}, "Ходы по статусам"),
+      el("div", { class: "chips" }, statusChips.length ? statusChips : el("span", { class: "muted" }, "Ходов не было."))),
+    el("div", { class: "grid2" },
+      el("div", { class: "card" }, el("h3", {}, "Модели"),
+        el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Роль"), el("th", {}, "Модель"), el("th", { class: "num" }, "Вызовы"),
+          el("th", { class: "num" }, "Ошибки"), el("th", { class: "num" }, "Токены"), el("th", { class: "num" }, "Первый токен"), el("th", { class: "num" }, "$"))),
+        el("tbody", {}, modelRows.length ? modelRows : el("tr", {}, el("td", { colspan: 7, class: "muted" }, "Нет данных."))))),
+      el("div", { class: "card" }, el("h3", {}, "Инструменты"),
+        el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Инструмент"), el("th", { class: "num" }, "Всего"),
+          el("th", { class: "num" }, "Успешно"), el("th", { class: "num" }, "Ошибки"), el("th", { class: "num" }, "Заблокировано"))),
+        el("tbody", {}, toolRows.length ? toolRows : el("tr", {}, el("td", { colspan: 5, class: "muted" }, "Инструменты не вызывались.")))))),
+    el("div", { class: "card" }, el("h3", {}, "Последние ошибки"),
+      el("div", { class: "errors-list" }, errors.length ? errors : el("div", { class: "muted" }, "Ошибок нет."))));
+}
+
+function topActionOnce(label, fn) {
+  if (![...$("topbar-actions").children].some((b) => b.textContent === label)) topAction(label, fn);
+}
+
+// ---------------------------------------------------------------- runs
+async function loadRuns(append = false) {
+  const root = $("runs");
+  const status = S.runsStatus || "";
+  topActionOnce("Обновить", () => { S.runsOffset = 0; loadRuns(); });
+  const items = await api(`/api/v1/admin/runs?limit=50&offset=${S.runsOffset}${status ? `&status=${status}` : ""}`);
+  const rows = items.map((r) => el("tr", { class: "clickable", onclick: () => openRun(r.id) },
+    el("td", { class: "nowrap" }, fmtDT(r.created_at)),
+    el("td", {}, r.chat_title || el("span", { class: "muted" }, r.principal)),
+    el("td", {}, pill(RUN_STATUS[r.status] || r.status, RUN_PILL[r.status] || ""), r.tainted ? " " : null,
+      r.tainted ? pill("недоверенный контент", "warn") : null),
+    el("td", { class: "num" }, fmtMs(r.duration_ms)),
+    el("td", { class: "num" }, num(r.usage?.llm_calls)),
+    el("td", { class: "num" }, money(r.usage?.cost_usd)),
+    el("td", {}, r.error ? el("span", { class: "error small" }, r.error.slice(0, 120)) : ""),
+    el("td", {}, r.active ? el("button", { class: "danger small", onclick: async (e) => {
+      e.stopPropagation(); await cancelRun(r.id); toast("Ход остановлен"); setTimeout(() => { S.runsOffset = 0; loadRuns(); }, 300);
+    } }, "Остановить") : null)));
+  if (!append) {
+    const sel = el("select", { class: "input inline", onchange: (e) => { S.runsStatus = e.target.value; S.runsOffset = 0; loadRuns(); } },
+      [["", "все"], ...Object.entries(RUN_STATUS)].map(([v, l]) => el("option", { value: v, selected: v === status }, l)));
+    S.runsBody = el("tbody");
+    S.runsMore = el("button", { class: "ghost", onclick: () => { S.runsOffset += 50; loadRuns(true); } }, "Показать ещё");
+    root.replaceChildren(
+      el("div", { class: "row" }, el("label", {}, "Статус", sel)),
+      el("div", { class: "card" }, el("table", { class: "table" },
+        el("thead", {}, el("tr", {}, ["Время", "Чат", "Статус", "Длительность", "LLM", "$", "Ошибка", ""].map((h, i) =>
+          el("th", { class: i >= 3 && i <= 5 ? "num" : "" }, h)))), S.runsBody)),
+      el("div", { class: "row" }, S.runsMore));
+  }
+  S.runsBody.append(...rows);
+  if (!append && !rows.length) S.runsBody.append(el("tr", {}, el("td", { colspan: 8, class: "muted" }, "Ходов нет.")));
+  S.runsMore.hidden = items.length < 50;
+}
+
+// ---------------------------------------------------------------- config helpers
+async function loadConfig() {
+  const c = await api("/api/v1/admin/config");
+  S.config = c.config;
+  S.defaults = c.defaults;
+  return c;
+}
+
+async function saveConfig(patch, okMessage = "Сохранено") {
+  try {
+    const c = await put("/api/v1/admin/config", patch);
+    S.config = c.config;
+    toast(okMessage);
+    return true;
+  } catch (e) {
+    toast(`Не сохранено: ${e.message}`, true);
+    return false;
+  }
+}
+
+function field(label, input, hint) {
+  return el("label", { class: "field" }, el("span", {}, label), input, hint ? el("span", { class: "hint" }, hint) : null);
+}
+
+// ---------------------------------------------------------------- models & keys
+async function loadCatalog(refresh = false) {
+  try {
+    const c = await api(`/api/v1/admin/llm/catalog${refresh ? "?refresh=true" : ""}`);
+    S.catalog = new Map(c.items.map((m) => [m.id, m]));
+    S.catalogList = c.items;
+  } catch (e) {
+    S.catalog = new Map();
+    S.catalogList = [];
+    S.catalogError = e.message;
+  }
+}
+
+async function loadModels() {
+  const [_, key] = await Promise.all([loadConfig(), api("/api/v1/admin/llm/key")]);
+  S.rolesDraft = clone(S.config.llm_roles);
+  if (!S.catalog) await loadCatalog();
+  renderModels(key);
+}
+
+function keyCard(key) {
+  const sourceText = { panel: `задан в панели (…${key.panel.hint || "????"})`, env: "задан через переменную окружения CA_OPENROUTER_API_KEY", none: "не задан" }[key.source];
+  const input = el("input", { type: "password", placeholder: "sk-or-…", autocomplete: "off" });
+  const out = el("div", { class: "test-out", hidden: true });
+  return el("div", { class: "card" },
+    el("div", { class: "card-head" }, el("h3", {}, "Ключ OpenRouter"),
+      pill(key.source === "none" ? "нет ключа" : "ключ есть", key.source === "none" ? "err" : "ok")),
+    el("p", { class: "small" }, "Источник: ", el("strong", {}, sourceText),
+      key.panel.set && !key.panel.readable ? el("span", { class: "error" }, " — не расшифровывается (сменился мастер-ключ), введите заново") : null),
+    el("div", { class: "row" }, input,
+      el("button", { class: "primary", onclick: async () => {
+        if (!input.value.trim()) return;
+        try { await put("/api/v1/admin/llm/key", { api_key: input.value.trim() }); input.value = ""; toast("Ключ сохранён (зашифрован)"); loadModels(); }
+        catch (e) { toast(e.message, true); }
+      } }, "Сохранить ключ"),
+      el("button", { onclick: async () => {
+        out.hidden = false; out.textContent = "Проверяю…";
+        const r = await post("/api/v1/admin/llm/key/check");
+        out.className = `test-out ${r.ok ? "ok-text" : "error"}`;
+        out.textContent = r.ok ? `Ключ работает${r.label ? ` (${r.label})` : ""}. Потрачено по ключу: ${money(r.usage, 2)}` +
+          (r.limit != null ? `, лимит ключа: ${money(r.limit, 2)}, осталось: ${money(r.limit_remaining, 2)}` : ", лимит ключа не установлен")
+          : `Ошибка: ${r.error}`;
+      } }, "Проверить ключ"),
+      key.panel.set ? el("button", { class: "ghost", onclick: async () => {
+        if (!confirm("Удалить ключ, сохранённый в панели?")) return;
+        await api("/api/v1/admin/llm/key", { method: "DELETE" }); toast("Ключ удалён"); loadModels();
+      } }, "Удалить из панели") : null),
+    out,
+    el("p", { class: "muted small" }, "Ключ хранится в базе в зашифрованном виде; мастер-ключ шифрования лежит в файле ",
+      el("code", {}, key.master_key_file), " — без него ключ не расшифровать. Ключ из панели имеет приоритет над переменной окружения."));
+}
+
+function modelInfo(id) {
+  const m = S.catalog?.get(id);
+  if (!S.catalog?.size) return el("span", { class: "muted small" }, "");
+  if (!m) return pill("нет в каталоге", "warn");
+  return el("span", { class: "small muted" }, `$${m.price_in}/$${m.price_out} за 1M · ${num(m.context)} ток.`, " ",
+    m.tools ? pill("tools", "ok") : pill("без tools", "err"));
+}
+
+function roleCard(name) {
+  const r = S.rolesDraft[name];
+  const list = el("div", { class: "role-models" });
+  const out = el("div", { class: "test-out", hidden: true });
+  const redraw = () => list.replaceChildren(...r.models.map((m, i) => {
+    const info = el("span", {}, modelInfo(m));
+    return el("div", { class: "role-model" },
+      el("span", { class: "muted small" }, i === 0 ? "1" : `↳${i + 1}`),
+      el("input", { value: m, list: "model-ids", oninput: (e) => { r.models[i] = e.target.value.trim(); info.replaceChildren(modelInfo(r.models[i])); } }),
+      info,
+      el("button", { class: "ghost small", disabled: r.models.length <= 1, onclick: () => { r.models.splice(i, 1); redraw(); } }, "✕"));
+  }));
+  redraw();
+  const numIn = (key, step, min, max) => el("input", { type: "number", step, min, max, value: r[key],
+    oninput: (e) => { r[key] = e.target.value === "" ? r[key] : Number(e.target.value); } });
+  return el("div", { class: "role" },
+    el("div", { class: "row" }, el("strong", {}, name), name === "chat" ? pill("основной диалог", "info") : null,
+      el("span", { class: "spacer" }),
+      el("button", { class: "small", onclick: async () => {
+        out.hidden = false; out.className = "test-out"; out.textContent = "Отправляю тестовый запрос…";
+        const res = await post("/api/v1/admin/llm/test", { role: name });
+        out.className = `test-out ${res.ok ? "" : "error"}`;
+        out.textContent = res.ok ? `✓ ${res.model} за ${fmtMs(res.ms)} · ${money(res.cost_usd)}\n${res.content}` : `✗ ${res.error}`;
+      } }, "Проверить"),
+      name !== "chat" ? el("button", { class: "ghost small", onclick: () => { delete S.rolesDraft[name]; renderModels(); } }, "Удалить роль") : null),
+    el("div", { class: "muted small" }, "Модели по порядку: если первая не ответила до первого токена — запрос уходит следующей."),
+    list,
+    el("div", { class: "row" }, el("button", { class: "ghost small", disabled: r.models.length >= 5, onclick: () => { r.models.push(""); redraw(); } }, "+ запасная модель")),
+    el("div", { class: "form" },
+      field("Температура", numIn("temperature", "0.05", 0, 2), "0 — строго, 1+ — творчески"),
+      field("Макс. токенов ответа", numIn("max_tokens", "100", 64, 200000)),
+      field("Таймаут первого токена, с", numIn("ttft_s", "1", 1, 300), "после него — запасная модель"),
+      field("Общий таймаут, с", numIn("total_s", "10", 10, 3600))),
+    out);
+}
+
+function renderModels(key) {
+  const root = $("models");
+  if (key) S.keyStatus = key;
+  const roles = Object.keys(S.rolesDraft);
+  const newRole = el("input", { placeholder: "имя роли, напр. summarize" });
+  const addTo = el("select", { class: "input" }, roles.map((r) => el("option", { value: r }, r)));
+  const search = el("input", { placeholder: "поиск: claude, gpt, qwen…", value: S.catalogQuery || "" });
+  const toolsOnly = el("input", { type: "checkbox", checked: S.catalogToolsOnly ?? true });
+  const tbody = el("tbody");
+  const drawCatalog = () => {
+    const q = search.value.toLowerCase();
+    S.catalogQuery = search.value;
+    S.catalogToolsOnly = toolsOnly.checked;
+    const items = (S.catalogList || []).filter((m) => (!toolsOnly.checked || m.tools) &&
+      (!q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q))).slice(0, 60);
+    tbody.replaceChildren(...items.map((m) => el("tr", {},
+      el("td", { class: "mono" }, m.id), el("td", { class: "num" }, num(m.context)),
+      el("td", { class: "num" }, m.price_in == null ? "—" : `$${m.price_in}`),
+      el("td", { class: "num" }, m.price_out == null ? "—" : `$${m.price_out}`),
+      el("td", {}, m.tools ? pill("да", "ok") : pill("нет")),
+      el("td", {}, el("button", { class: "small", onclick: () => {
+        const role = S.rolesDraft[addTo.value];
+        if (role.models.includes(m.id)) return toast("Уже есть в роли");
+        if (role.models.length >= 5) return toast("Не больше 5 моделей в роли", true);
+        role.models.push(m.id); renderModels(); toast(`Добавлено в «${addTo.value}» — не забудьте сохранить`);
+      } }, "+ в роль")))));
+  };
+  search.addEventListener("input", drawCatalog);
+  toolsOnly.addEventListener("change", drawCatalog);
+  drawCatalog();
+  const datalist = el("datalist", { id: "model-ids" }, (S.catalogList || []).slice(0, 400).map((m) => el("option", { value: m.id })));
+  const dc = el("select", { class: "input", onchange: async (e) => { await saveConfig({ data_collection: e.target.value }); } },
+    el("option", { value: "deny", selected: S.config.data_collection === "deny" }, "запрещать (рекомендуется)"),
+    el("option", { value: "allow", selected: S.config.data_collection === "allow" }, "разрешать"));
+
+  root.replaceChildren(datalist,
+    keyCard(S.keyStatus),
+    el("div", { class: "card" }, el("h3", {}, "Приватность"),
+      el("div", { class: "form" }, field("Провайдеры, которые хранят или обучаются на запросах", dc,
+        "Параметр provider.data_collection в OpenRouter. При «запрещать» часть моделей (особенно бесплатных) может стать недоступной."))),
+    el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Роли моделей"),
+        el("button", { class: "ghost small", onclick: () => { S.rolesDraft = clone(S.defaults.llm_roles); renderModels(); toast("Подставлены значения по умолчанию — сохраните, чтобы применить"); } }, "По умолчанию"),
+        el("button", { class: "primary", onclick: async () => {
+          for (const r of Object.values(S.rolesDraft)) r.models = r.models.filter(Boolean);
+          if (await saveConfig({ llm_roles: S.rolesDraft }, "Роли сохранены и применены")) loadModels();
+        } }, "Сохранить роли")),
+      el("p", { class: "muted small" }, "Роль — это задача (диалог, сводка, извлечение фактов…), под которую выбирается модель. Кнопка «Проверить» отправляет тестовый запрос по сохранённой конфигурации."),
+      el("div", { class: "role-models" }, roles.map(roleCard)),
+      el("div", { class: "row" }, newRole, el("button", { onclick: () => {
+        const n = newRole.value.trim().toLowerCase();
+        if (!/^[a-z][a-z0-9_]{1,30}$/.test(n)) return toast("Имя роли: латиница, цифры, _", true);
+        if (S.rolesDraft[n]) return toast("Такая роль уже есть", true);
+        S.rolesDraft[n] = { ...clone(S.rolesDraft.chat), models: [...S.rolesDraft.chat.models] };
+        renderModels();
+      } }, "+ роль"))),
+    el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Каталог OpenRouter"),
+        el("button", { class: "ghost small", onclick: async () => { await loadCatalog(true); renderModels(); toast("Каталог обновлён"); } }, "Обновить каталог")),
+      S.catalogError ? el("p", { class: "error small" }, S.catalogError) : null,
+      el("div", { class: "row" }, search, el("label", { class: "switch" }, toolsOnly, "только с поддержкой инструментов"),
+        el("span", { class: "spacer" }), el("label", { class: "small" }, "добавлять в роль ", addTo)),
+      el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Модель"), el("th", { class: "num" }, "Контекст"),
+        el("th", { class: "num" }, "Вход $/1M"), el("th", { class: "num" }, "Выход $/1M"), el("th", {}, "Инструменты"), el("th", {}, ""))), tbody)));
+}
+
+// ---------------------------------------------------------------- tools & grants
+async function loadTools() {
+  const [data] = await Promise.all([api("/api/v1/admin/tools"), loadConfig()]);
+  S.grantsDraft = clone(S.config.grants);
+  const root = $("tools");
+  const principals = data.principals;
+  const rows = data.tools.map((t) => el("tr", {},
+    el("td", {}, el("input", { type: "checkbox", checked: t.enabled, title: "Включён", onchange: async (e) => {
+      const disabled = new Set(S.config.disabled_tools);
+      if (e.target.checked) disabled.delete(t.id); else disabled.add(t.id);
+      if (await saveConfig({ disabled_tools: [...disabled] }, e.target.checked ? "Инструмент включён" : "Инструмент выключен")) loadTools();
+    } })),
+    el("td", {}, el("strong", {}, t.title), " ", el("span", { class: "mono muted" }, t.id),
+      el("div", { class: "muted small" }, t.description)),
+    el("td", {}, pill(RISK[t.risk], t.risk >= 3 ? "err" : t.risk === 2 ? "warn" : "ok")),
+    el("td", {}, t.trust === "untrusted" ? pill("внешний контент", "warn") : pill("доверенный")),
+    ...principals.map((p) => { const [txt, cls] = ACCESS[t.access[p]] || [t.access[p], ""]; return el("td", {}, pill(txt, cls)); })));
+
+  const grantsBox = el("div", { class: "role-models" });
+  const drawGrants = () => grantsBox.replaceChildren(...Object.entries(S.grantsDraft).map(([p, list]) => el("div", { class: "role" },
+    el("div", { class: "row" }, el("strong", {}, PRINCIPALS[p] || p), el("span", { class: "mono muted" }, p), el("span", { class: "spacer" }),
+      el("button", { class: "ghost small", onclick: () => { delete S.grantsDraft[p]; drawGrants(); } }, "Удалить")),
+    ...list.map((g, i) => el("div", { class: "row" },
+      el("input", { value: g.pattern, placeholder: "files.* или web.search", oninput: (e) => { g.pattern = e.target.value.trim(); } }),
+      el("select", { class: "input", onchange: (e) => { g.max_auto_risk = +e.target.value; } },
+        RISK.map((r, lvl) => el("option", { value: lvl, selected: lvl === g.max_auto_risk }, `авто до ${r}`))),
+      el("input", { value: (g.paths || []).join(", "), placeholder: "папки: notes/*, docs/*", title: "Для files.*: без подтверждения только эти пути (шаблоны через запятую). Пусто — любые.",
+        oninput: (e) => { g.paths = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); } }),
+      el("input", { value: (g.domains || []).join(", "), placeholder: "сайты: *.wikipedia.org", title: "Для web.fetch: без подтверждения только эти сайты. Пусто — любые.",
+        oninput: (e) => { g.domains = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); } }),
+      el("button", { class: "ghost small", onclick: () => { list.splice(i, 1); drawGrants(); } }, "✕"))),
+    el("div", {}, el("button", { class: "ghost small", onclick: () => { list.push({ pattern: "", max_auto_risk: 0, paths: [], domains: [] }); drawGrants(); } }, "+ правило")))));
+  drawGrants();
+  const newP = el("input", { placeholder: "субъект, напр. research или automation:daily" });
+
+  root.replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Инструменты"),
+      el("p", { class: "muted small" }, "Выключенный инструмент не виден модели совсем. Доступ показан для каждого субъекта по текущим правилам ниже."),
+      el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Вкл"), el("th", {}, "Инструмент"), el("th", {}, "Риск"), el("th", {}, "Результат"),
+        ...principals.map((p) => el("th", {}, PRINCIPALS[p] || p)))), el("tbody", {}, rows))),
+    el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Права (гранты)"),
+        el("button", { class: "ghost small", onclick: () => { S.grantsDraft = clone(S.defaults.grants); drawGrants(); } }, "По умолчанию"),
+        el("button", { class: "primary", onclick: async () => {
+          for (const list of Object.values(S.grantsDraft)) for (let i = list.length - 1; i >= 0; i--) if (!list[i].pattern) list.splice(i, 1);
+          if (await saveConfig({ grants: S.grantsDraft }, "Права сохранены и применены")) loadTools();
+        } }, "Сохранить права")),
+      el("p", { class: "muted small" }, "Правило: шаблон инструментов и максимальный уровень риска, который выполняется без подтверждения. Выше уровня — нужно подтверждение (появится на этапе 2, пока такие действия не выполняются). Нет правила — инструмента нет. После чтения внешнего контента (веб, документы) любые действия от L2 требуют подтверждения независимо от правил."),
+      grantsBox,
+      el("div", { class: "row" }, newP, el("button", { onclick: () => {
+        const p = newP.value.trim();
+        if (!p) return;
+        S.grantsDraft[p] = S.grantsDraft[p] || [];
+        drawGrants();
+      } }, "+ субъект"))),
+    el("div", { class: "card" }, el("h3", {}, "Уровни риска"),
+      el("table", { class: "table" }, el("tbody", {}, [
+        ["L0", "Чтение", "поиск, чтение файлов и страниц"], ["L1", "Черновики", "создать папку, черновик, заметку"],
+        ["L2", "Обратимые", "записать или дописать файл"], ["L3", "Подтверждение", "удалить, отправить письмо, выполнить команду"],
+        ["L4", "Запрещено автономно", "платежи, смена паролей"]].map(([a, b, c]) => el("tr", {}, el("td", {}, pill(a)), el("td", {}, b), el("td", { class: "muted" }, c)))))));
+}
+
+// ---------------------------------------------------------------- behavior & limits
+async function loadBehavior() {
+  await loadConfig();
+  const c = S.config, d = S.defaults;
+  const f = {};
+  const numIn = (key, step, min, max) => (f[key] = el("input", { type: "number", step, min, max, value: c[key] }));
+  const tzs = ["Europe/Moscow", "Europe/Samara", "Asia/Yekaterinburg", "Asia/Novosibirsk", "Asia/Krasnoyarsk",
+    "Asia/Irkutsk", "Asia/Vladivostok", "Europe/Kaliningrad", "Europe/Minsk", "Europe/Kyiv", "Asia/Almaty", "UTC"];
+  f.timezone = el("input", { value: c.timezone, list: "tz-list" });
+  f.custom_instructions = el("textarea", { rows: 6, maxlength: 4000, placeholder: "Например: обращайся ко мне на «ты»; отвечай кратко; я живу в Казани." }, c.custom_instructions);
+  const hint = (key, unit = "") => `по умолчанию: ${d[key]}${unit}`;
+  $("behavior").replaceChildren(
+    el("datalist", { id: "tz-list" }, tzs.map((t) => el("option", { value: t }))),
+    el("div", { class: "card" }, el("h3", {}, "Лимиты расходов"),
+      el("div", { class: "form" },
+        field("Дневной лимит, $", numIn("daily_budget_usd", "0.5", 0, 1000), `${hint("daily_budget_usd")} · при достижении модель не вызывается до конца дня`),
+        field("Лимит на один запрос, $", numIn("run_budget_usd", "0.05", 0, 100), hint("run_budget_usd")))),
+    el("div", { class: "card" }, el("h3", {}, "Выполнение запроса"),
+      el("div", { class: "form" },
+        field("Максимум шагов (вызовов модели)", numIn("run_max_iterations", "1", 1, 50), `${hint("run_max_iterations")} · после — модель обязана дать итоговый ответ`),
+        field("Таймаут запроса, с", numIn("run_deadline_s", "10", 10, 3600), hint("run_deadline_s")),
+        field("Сообщений истории в контексте", numIn("history_messages", "1", 2, 200), hint("history_messages")),
+        field("Ждать подтверждения, с", numIn("approval_timeout_s", "60", 30, 86400), `${hint("approval_timeout_s")} · потом действие считается отклонённым; время ожидания не входит в таймаут запроса`),
+        field("Часовой пояс", f.timezone, `${hint("timezone")} · дата и время в ответах и границы «дня» для лимита`))),
+    el("div", { class: "card" }, el("h3", {}, "Инструкции ассистенту"),
+      field("Добавляются в системный промпт каждого запроса", f.custom_instructions, "До 4000 символов. Это ваши постоянные пожелания к стилю и поведению.")),
+    el("div", { class: "card" }, el("h3", {}, "Память"),
+      el("div", { class: "form" },
+        el("label", { class: "switch field" }, (f.memory_enabled = el("input", { type: "checkbox", checked: c.memory_enabled })),
+          "Запоминать важное из разговоров автоматически"),
+        field("Разбирать разговор после простоя, с", numIn("memory_extract_delay_s", "60", 0, 86400), `${hint("memory_extract_delay_s")} · извлечение идёт по сегментам, а не после каждой реплики`),
+        field("Модель эмбеддингов (поиск по смыслу)", (f.embedding_model = el("input", { value: c.embedding_model, placeholder: "пусто — только поиск по словам" })),
+          `${hint("embedding_model")} · при смене модели старые записи перевекторизуются кнопкой «Обслуживание»`))),
+    el("div", { class: "card" }, el("h3", {}, "Утренний дайджест"),
+      el("div", { class: "form" },
+        el("label", { class: "switch field" }, (f.digest_enabled = el("input", { type: "checkbox", checked: c.digest_enabled })),
+          "Каждый день присылать сводку: задачи на сегодня, просроченное, что ждёт решения"),
+        field("Время (часовой пояс выше)", (f.digest_time = el("input", { type: "time", value: c.digest_time })), hint("digest_time")))),
+    el("div", { class: "row" },
+      el("button", { class: "ghost", onclick: async () => {
+        if (!confirm("Сбросить ВСЕ настройки панели (роли, права, лимиты, инструкции) к значениям по умолчанию?")) return;
+        const r = await post("/api/v1/admin/config/reset"); S.config = r.config; toast("Настройки сброшены"); loadBehavior();
+      } }, "Сбросить все настройки"),
+      el("span", { class: "spacer" }),
+      el("button", { class: "primary", onclick: async () => {
+        const patch = { timezone: f.timezone.value.trim(), custom_instructions: f.custom_instructions.value,
+          memory_enabled: f.memory_enabled.checked, embedding_model: f.embedding_model.value.trim(),
+          digest_enabled: f.digest_enabled.checked, digest_time: f.digest_time.value };
+        for (const k of ["daily_budget_usd", "run_budget_usd", "run_max_iterations", "run_deadline_s", "history_messages", "approval_timeout_s", "memory_extract_delay_s"]) patch[k] = Number(f[k].value);
+        if (await saveConfig(patch, "Настройки сохранены и применены")) loadBehavior();
+      } }, "Сохранить")));
+}
+
+// ---------------------------------------------------------------- devices
+async function loadDevices() {
+  const list = await api("/api/v1/admin/devices");
+  const name = el("input", { placeholder: "Название, напр. Телефон" });
+  const role = el("select", { class: "input" }, el("option", { value: "user" }, "пользователь (только чат)"), el("option", { value: "admin" }, "администратор"));
+  const created = el("div");
+  const rows = list.map((d) => el("tr", {},
+    el("td", {}, d.name, d.id === S.me.id ? el("span", { class: "muted small" }, " (это вы)") : null),
+    el("td", {}, pill(d.role === "admin" ? "администратор" : "пользователь", d.role === "admin" ? "info" : "")),
+    el("td", { class: "nowrap" }, fmtDT(d.created_at)), el("td", { class: "nowrap" }, fmtDT(d.last_seen_at)),
+    el("td", {}, d.revoked_at ? pill("отозван", "err") : pill("активен", "ok")),
+    el("td", {}, d.revoked_at ? null : el("button", { class: "ghost small", onclick: async () => {
+      if (!confirm(`Отозвать токен «${d.name}»? Устройство потеряет доступ сразу.`)) return;
+      try {
+        const r = await post(`/api/v1/admin/devices/${d.id}/revoke`);
+        toast("Токен отозван");
+        if (r.self) logout("Вы отозвали собственный токен."); else loadDevices();
+      } catch (e) { toast(e.message, true); }
+    } }, "Отозвать"))));
+  $("devices").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Новое устройство"),
+      el("div", { class: "row" }, name, role, el("button", { class: "primary", onclick: async () => {
+        if (!name.value.trim()) return toast("Укажите название", true);
+        try {
+          const r = await post("/api/v1/admin/devices", { name: name.value.trim(), role: role.value });
+          created.replaceChildren(el("div", { class: "secret-box" },
+            el("span", {}, "Токен для «", r.device.name, "» — показывается один раз:"), el("code", {}, r.token),
+            el("button", { class: "small", onclick: () => copyText(r.token) }, "Копировать")));
+          name.value = "";
+          const keep = created;
+          await loadDevices();
+          $("devices").querySelector(".card").append(keep);
+        } catch (e) { toast(e.message, true); }
+      } }, "Выдать токен")), created,
+      el("p", { class: "muted small" }, "Пользователь видит только чаты и свои расходы. Администратор — всю панель.")),
+    el("div", { class: "card" }, el("h3", {}, "Устройства"),
+      el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Название", "Роль", "Создано", "Последняя активность", "Статус", ""].map((h) => el("th", {}, h)))),
+        el("tbody", {}, rows))));
+}
+
+// ---------------------------------------------------------------- system
+async function loadSystem() {
+  topActionOnce("Обновить", loadSystem);
+  const s = await api("/api/v1/admin/system");
+  const kv = (k, v) => [el("div", { class: "k" }, k), el("div", {}, v)];
+  const up = s.uptime_s;
+  const uptime = up < 3600 ? `${Math.floor(up / 60)} мин` : up < 86400 ? `${Math.floor(up / 3600)} ч ${Math.floor((up % 3600) / 60)} мин` : `${Math.floor(up / 86400)} д ${Math.floor((up % 86400) / 3600)} ч`;
+  const active = s.active_runs.map((r) => el("tr", {}, el("td", {}, r.chat_title || "—"), el("td", {}, fmtDT(r.created_at)),
+    el("td", {}, pill(RUN_STATUS[r.status] || r.status, "info")),
+    el("td", {}, el("button", { class: "ghost small", onclick: () => openRun(r.id) }, "детали"), " ",
+      el("button", { class: "danger small", onclick: async () => { await cancelRun(r.id); toast("Ход остановлен"); setTimeout(loadSystem, 300); } }, "Остановить"))));
+  $("system").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, "Стоп-кран"), s.kill_switch ? pill("включён", "err") : pill("выключен", "ok")),
+      el("div", { class: "big-switch" },
+        s.kill_switch
+          ? el("button", { class: "primary", onclick: () => setKill(false) }, "Снять стоп-кран")
+          : el("button", { class: "danger", onclick: () => setKill(true) }, "Остановить всё"),
+        el("span", { class: "muted small" }, "Останавливает все выполняющиеся ходы и запрещает новые запросы, пока стоп-кран не снят."))),
+    el("div", { class: "grid2" },
+      el("div", { class: "card" }, el("h3", {}, "Сервер"), el("div", { class: "kv" },
+        kv("Версия", s.version), kv("Работает", `${uptime} (с ${fmtDT(s.started_at)})`), kv("Python", s.python), kv("Платформа", s.platform),
+        kv("Ключ LLM", s.llm_key.set ? `есть (${s.llm_key.source === "panel" ? "из панели" : "из окружения"})` : el("span", { class: "error" }, "не задан")),
+        kv("Мастер-ключ", el("span", { class: "mono small" }, s.master_key_file)))),
+      el("div", { class: "card" }, el("h3", {}, "База данных"), el("div", { class: "kv" },
+        kv("Состояние", s.db.ok ? pill(`работает · ${s.db.ping_ms} мс`, "ok") : pill(s.db.error || "ошибка", "err")),
+        kv("Тип", s.db.dialect), kv("Адрес", el("span", { class: "mono small" }, s.db.url)),
+        ...Object.entries(s.db.counts).map(([k, v]) => kv(k, num(v))))),
+      el("div", { class: "card" }, el("h3", {}, "Рабочая папка"), el("div", { class: "kv" },
+        kv("Путь", el("span", { class: "mono small" }, s.workspace.path)),
+        kv("Файлов", `${num(s.workspace.files)}${s.workspace.truncated ? "+" : ""}`), kv("Размер", bytes(s.workspace.bytes)))),
+      el("div", { class: "card" }, el("h3", {}, "Песочница Python"), el("div", { class: "kv" },
+        kv("Docker", s.sandbox.docker ? pill("работает", "ok") : pill("недоступен", "err")),
+        kv("Образ", s.sandbox.image ? pill(s.sandbox.image_name || "есть", "ok") : pill("не собран", "err")),
+        s.sandbox.error ? kv("Подробности", el("span", { class: "error small" }, s.sandbox.error)) : [])),
+      el("div", { class: "card" }, el("h3", {}, "Подтверждения и расширения"), el("div", { class: "kv" },
+        kv("Ждут решения", s.approvals_pending ? el("button", { class: "small", onclick: () => setView("inbox") }, `${s.approvals_pending} — открыть`) : "0"),
+        kv("MCP", Object.keys(s.mcp).length ? Object.entries(s.mcp).map(([k, v]) => pill(`${k}: ${v}`, v === "connected" ? "ok" : v === "error" ? "err" : "")) : "не подключены")))),
+    el("div", { id: "tg-slot" }),
+    el("div", { class: "card" }, el("h3", {}, "Выполняются сейчас"),
+      active.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Чат", "Начат", "Статус", ""].map((h) => el("th", {}, h)))), el("tbody", {}, active))
+        : el("div", { class: "muted" }, "Ничего не выполняется.")));
+  $("tg-slot").replaceWith(await telegramCard());
+}
+
+async function setKill(engaged) {
+  if (engaged && !confirm("Остановить все выполняющиеся ходы и запретить новые запросы?")) return;
+  const r = await post("/api/v1/admin/kill-switch", { engaged });
+  toast(engaged ? `Стоп-кран включён${r.cancelled_runs ? `, остановлено ходов: ${r.cancelled_runs}` : ""}` : "Стоп-кран снят");
+  await loadMe();
+  if (S.view === "system") loadSystem();
+}
+
+// ---------------------------------------------------------------- inbox (approvals)
+async function loadInbox() {
+  const filter = S.inboxFilter || "pending";
+  const items = await api(`/api/v1/approvals?limit=100${filter === "all" ? "" : `&status=${filter}`}`);
+  const sel = el("select", { class: "input inline", onchange: (e) => { S.inboxFilter = e.target.value; loadInbox(); } },
+    [["pending", "ждут решения"], ["all", "все"], ["approved", "разрешённые"], ["rejected", "отклонённые"], ["expired", "просроченные"]]
+      .map(([v, l]) => el("option", { value: v, selected: v === filter }, l)));
+  const cards = items.map((a) => {
+    const pending = a.status === "pending";
+    const argsBox = el("textarea", { class: "args", spellcheck: "false", disabled: !pending },
+      JSON.stringify(a.decided_args ?? a.args, null, 2));
+    const comment = el("input", { placeholder: "комментарий (необязательно, увидит ассистент при отказе)", disabled: !pending });
+    const decide = async (approve) => {
+      let args;
+      if (approve) {
+        try { args = JSON.parse(argsBox.value); } catch { return toast("Аргументы — некорректный JSON", true); }
+        if (JSON.stringify(args) === JSON.stringify(a.args)) args = undefined;
+      }
+      try {
+        await post(`/api/v1/approvals/${a.id}`, { decision: approve ? "approve" : "reject", args, comment: comment.value || undefined });
+        toast(approve ? "Разрешено — ассистент продолжает" : "Отклонено");
+        refreshInboxBadge();
+      } catch (e) { toast(e.message, true); loadInbox(); }
+    };
+    const left = Math.max(0, Math.round((new Date(a.expires_at) - Date.now()) / 60000));
+    return el("div", { class: "approval" },
+      el("div", { class: "row" }, el("strong", {}, a.title || toolName(a.tool_id)), el("span", { class: "mono muted" }, a.tool_id),
+        pill(RISK[a.risk] || `L${a.risk}`, a.risk >= 3 ? "err" : "warn"), el("span", { class: "spacer" }),
+        pill(TOOL_STATUS[a.status] || a.status, { approved: "ok", rejected: "err", pending: "warn" }[a.status] || ""),
+        el("span", { class: "muted small" }, pending ? `осталось ~${left} мин` : fmtDT(a.decided_at))),
+      el("div", { class: "small" }, el("strong", {}, "Почему спрашиваем: "), a.reason),
+      a.explanation ? el("div", { class: "expl" }, `Ассистент: ${a.explanation}`) : null,
+      el("label", { class: "field" }, el("span", { class: "small muted" }, pending ? "Аргументы (можно исправить перед разрешением)" : "Аргументы"), argsBox),
+      pending ? el("div", { class: "row" }, comment, el("span", { class: "spacer" }),
+        el("button", { class: "ghost", onclick: () => decide(false) }, "Отклонить"),
+        el("button", { class: "primary", onclick: () => decide(true) }, "Разрешить")) : (a.comment ? el("div", { class: "muted small" }, `Комментарий: ${a.comment}`) : null),
+      el("div", { class: "row small" }, el("button", { class: "ghost small", onclick: () => openRun(a.run_id) }, "ход выполнения"),
+        a.chat_id ? el("button", { class: "ghost small", onclick: () => { setView("chat"); openChat(a.chat_id); } }, "открыть чат") : null));
+  });
+  $("inbox").replaceChildren(
+    el("div", { class: "row" }, el("label", {}, "Показать", sel)),
+    el("p", { class: "muted small" }, "Здесь появляются действия, которые ассистент не может выполнить без вас: удаление, запись после чтения внешних страниц, действия вне разрешённых папок и сайтов, расширения с побочными эффектами. Пока вы не решили, ход стоит на паузе."),
+    ...(cards.length ? cards : [el("div", { class: "card muted" }, filter === "pending" ? "Ничего не ждёт вашего решения." : "Пусто.")]));
+}
+
+// ---------------------------------------------------------------- memory
+const MEM_KIND = { profile: "профиль", preference: "предпочтение", behavior: "правило для ассистента",
+  fact: "факт", project_note: "проект", decision: "решение", commitment: "обязательство", context: "сейчас (временно)", episode: "эпизод" };
+const MEM_STATUS = { confirmed: ["подтверждено", "ok"], candidate: ["ждёт подтверждения", "warn"],
+  retracted: ["отозвано", "err"], superseded: ["устарело", ""], expired: ["истекло", ""] };
+const MEM_EPI = { user_stated: "сказано вами", user_confirmed: "подтверждено вами", inferred: "догадка ассистента",
+  observed_tool: "из инструмента", external_source: "внешний источник" };
+const MEM_TABS = [["candidate", "Входящие"], ["confirmed", "Подтверждённое"], ["", "Всё"], ["retracted", "Отозванное"], ["superseded", "Устаревшее"]];
+
+async function loadMemory() {
+  topActionOnce("Обновить", loadMemory);
+  const tab = S.memTab ?? "candidate";
+  const q = S.memQuery || "";
+  const kind = S.memKind || "";
+  const params = new URLSearchParams({ limit: "200" });
+  if (q) params.set("q", q);
+  if (tab) params.set("status", tab);
+  if (kind) params.set("kind", kind);
+  const [items, stats] = await Promise.all([api(`/api/v1/memory?${params}`), api("/api/v1/memory/stats")]);
+  refreshMemoryBadge();
+  const byStatus = stats.by_status || {};
+  const search = el("input", { placeholder: "поиск по смыслу: «где я живу», «машина»…", value: q });
+  search.addEventListener("keydown", (e) => { if (e.key === "Enter") { S.memQuery = search.value.trim(); loadMemory(); } });
+  const kindSel = el("select", { class: "input", onchange: (e) => { S.memKind = e.target.value; loadMemory(); } },
+    el("option", { value: "" }, "все типы"), Object.entries(MEM_KIND).map(([k, l]) => el("option", { value: k, selected: k === kind }, l)));
+  const tabs = el("div", { class: "mem-tabs" }, MEM_TABS.map(([st, label]) => el("button", {
+    class: `small ${st === tab ? "active" : ""}`, onclick: () => { S.memTab = st; loadMemory(); } },
+    label + (st && byStatus[st] ? ` (${byStatus[st]})` : ""))));
+
+  const newText = el("input", { placeholder: "Например: Пользователь предпочитает созвоны после 15:00" });
+  const newKind = el("select", { class: "input" }, Object.entries(MEM_KIND).filter(([k]) => k !== "episode").map(([k, l]) => el("option", { value: k, selected: k === "fact" }, l)));
+  const newSens = el("select", { class: "input" }, [["normal", "обычное"], ["personal", "личное"], ["sensitive", "чувствительное"]].map(([v, l]) => el("option", { value: v }, l)));
+  const reportBox = el("div", { class: "small muted" });
+
+  const cards = items.map((m) => memCard(m));
+  $("memory").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("strong", {}, `Записей: ${num(Object.values(byStatus).reduce((a, b) => a + b, 0))}`),
+        pill(`подтверждено ${byStatus.confirmed || 0}`, "ok"), pill(`ждёт ${byStatus.candidate || 0}`, byStatus.candidate ? "warn" : ""),
+        el("span", { class: "spacer" }),
+        stats.enabled ? null : pill("автоматическое запоминание выключено", "err"),
+        el("button", { class: "small", onclick: async () => {
+          reportBox.textContent = "Разбираю разговоры…";
+          try {
+            const reps = await post("/api/v1/memory/extract", {});
+            const sum = (k) => reps.reduce((a, r) => a + (r[k] || 0), 0);
+            const errs = reps.filter((r) => r.error);
+            reportBox.textContent = reps.length
+              ? `Чатов: ${reps.length}. Новых подтверждённых: ${sum("added_confirmed")}, на проверку: ${sum("added_candidates") + sum("conflicts")}, обновлено: ${sum("updated") + sum("superseded")}, повторов: ${sum("duplicates")}${errs.length ? `. Ошибок: ${errs.length} — ${errs[0].error}` : ""}`
+              : "Новых разговоров нет.";
+            loadMemoryKeepReport(reportBox.textContent);
+          } catch (e) { reportBox.textContent = e.message; }
+        } }, "Разобрать разговоры сейчас"),
+        S.me.role === "admin" ? el("button", { class: "ghost small", onclick: async () => {
+          const r = await post("/api/v1/memory/maintenance"); toast(`Обслуживание: истекло ${r.expired}, векторов добавлено ${r.embedded}`); loadMemory();
+        } }, "Обслуживание") : null),
+      el("div", { class: "muted small" }, `Важное из разговоров запоминается автоматически, когда чат простаивает ${Math.round(stats.extract_delay_s / 60)} мин. Ваши прямые слова сохраняются сразу как подтверждённые; догадки ассистента и противоречия попадают во «Входящие». Поиск по смыслу: ${stats.embedding_model || "выключен (только по словам)"}.`),
+      reportBox),
+    el("div", { class: "card" }, el("h3", {}, "Добавить вручную"),
+      el("div", { class: "row" }, newText, newKind, newSens, el("button", { class: "primary", onclick: async () => {
+        if (newText.value.trim().length < 3) return;
+        try { await post("/api/v1/memory", { content: newText.value.trim(), kind: newKind.value, sensitivity: newSens.value }); toast("Добавлено"); S.memTab = "confirmed"; loadMemory(); }
+        catch (e) { toast(e.message, true); }
+      } }, "Добавить"))),
+    el("div", { class: "row" }, tabs, el("span", { class: "spacer" }), kindSel, search,
+      el("button", { class: "small", onclick: () => { S.memQuery = search.value.trim(); loadMemory(); } }, "Найти"),
+      q ? el("button", { class: "ghost small", onclick: () => { S.memQuery = ""; loadMemory(); } }, "сбросить") : null),
+    ...(cards.length ? cards : [el("div", { class: "card muted" }, tab === "candidate" ? "Ничего не ждёт подтверждения." : "Пусто.")]));
+  if (S.memReport) { reportBox.textContent = S.memReport; S.memReport = null; }
+}
+
+function loadMemoryKeepReport(text) { S.memReport = text; loadMemory(); }
+
+function memCard(m) {
+  const [stText, stCls] = MEM_STATUS[m.status] || [m.status, ""];
+  const textBox = el("div", { class: "text" }, m.content);
+  const details = el("details", {}, el("summary", { class: "small" }, "источник и история"));
+  details.addEventListener("toggle", async () => {
+    if (!details.open || details.dataset.loaded) return;
+    details.dataset.loaded = "1";
+    const d = await api(`/api/v1/memory/${m.id}`);
+    details.append(
+      ...d.sources.map((s) => el("div", { class: "small" }, `• ${s.type === "message" ? "из разговора" : s.type === "manual" ? "добавлено вручную" : "инструмент"} · ${fmtDT(s.at)}`,
+        s.quote ? el("span", { class: "muted" }, ` — «${s.quote}»`) : null,
+        s.type === "message" && s.ref ? el("button", { class: "ghost small", onclick: () => { setView("chat"); openChat(s.ref); } }, "открыть чат") : null)),
+      el("div", { class: "small muted" }, "История:"),
+      ...d.history.map((h) => el("div", { class: "small" }, `${fmtDT(h.at)} · ${h.op} · ${h.actor}${h.reason ? ` · ${h.reason}` : ""}`,
+        h.before && h.after && h.before.content !== h.after.content ? el("div", { class: "muted" }, `было: ${h.before.content}`) : null)));
+  });
+  const act = (label, fn, cls = "ghost small") => el("button", { class: cls, onclick: async () => { try { await fn(); } catch (e) { toast(e.message, true); } } }, label);
+  const patch = (body) => api(`/api/v1/memory/${m.id}`, { method: "PATCH", body: JSON.stringify(body) });
+  const conflict = m.attributes?.conflict_with ? el("div", { class: "conflict" }, "Противоречит записи: ", el("span", { class: "muted" }, "загрузка…")) : null;
+  if (conflict) api(`/api/v1/memory/${m.attributes.conflict_with}`).then((d) => {
+    conflict.replaceChildren(`Противоречит записи «${d.item.content}» (${(MEM_STATUS[d.item.status] || [d.item.status])[0]}). Подтвердите новую — старая останется; отзовите ненужную.`);
+  }).catch(() => conflict.remove());
+  const active = m.status === "confirmed" || m.status === "candidate";
+  return el("div", { class: `mem ${m.status}` },
+    textBox,
+    el("div", { class: "meta" }, pill(MEM_KIND[m.kind] || m.kind, "info"), pill(stText, stCls),
+      el("span", { class: "muted" }, MEM_EPI[m.epistemic] || m.epistemic),
+      m.status === "candidate" ? el("span", { class: "muted" }, `уверенность ${Math.round(m.confidence * 100)}%`) : null,
+      m.sensitivity !== "normal" ? pill(m.sensitivity === "sensitive" ? "чувствительное" : "личное", "warn") : null,
+      m.expires_at ? el("span", { class: "muted" }, `до ${fmtDT(m.expires_at)}`) : null,
+      m.score != null ? el("span", { class: "muted" }, `релевантность ${m.score}`) : null,
+      el("span", { class: "spacer" }), el("span", { class: "muted" }, fmtDT(m.updated_at))),
+    conflict,
+    el("div", { class: "row" },
+      m.status === "candidate" ? act("Подтвердить", async () => { await patch({ status: "confirmed" }); toast("Подтверждено"); loadMemory(); }, "primary small") : null,
+      active ? act("Изменить", async () => {
+        const input = el("input", { value: m.content });
+        textBox.replaceChildren(el("div", { class: "row" }, input,
+          act("Сохранить", async () => { await patch({ content: input.value.trim() }); toast("Сохранено"); loadMemory(); }, "primary small"),
+          act("Отмена", async () => loadMemory())));
+        input.focus();
+      }) : null,
+      m.status === "retracted" ? act("Вернуть", async () => { await patch({ status: "confirmed" }); loadMemory(); }) : null,
+      active ? act(m.status === "candidate" ? "Отклонить" : "Забыть", async () => {
+        await api(`/api/v1/memory/${m.id}`, { method: "DELETE" }); toast("Отозвано (можно вернуть во вкладке «Отозванное»)"); loadMemory();
+      }) : null,
+      act("Удалить навсегда", async () => {
+        if (!confirm("Удалить запись навсегда? Текст, источники и вектор будут стёрты без возможности восстановления.")) return;
+        await api(`/api/v1/memory/${m.id}?hard=true`, { method: "DELETE" }); toast("Удалено навсегда"); loadMemory();
+      }),
+      el("span", { class: "spacer" }), details));
+}
+
+// ---------------------------------------------------------------- MCP extensions
+function parseEnv(text) {
+  const env = {};
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (m) env[m[1]] = m[2];
+  }
+  return env;
+}
+
+async function loadMcp() {
+  topActionOnce("Обновить", loadMcp);
+  const servers = await api("/api/v1/admin/mcp");
+  const statusPill = (s) => pill({ connected: "подключён", connecting: "подключается", error: "ошибка", stopped: "остановлен" }[s.status] || s.status,
+    { connected: "ok", error: "err", connecting: "info" }[s.status] || "");
+  const cards = servers.map((s) => {
+    const overrides = clone(s.tool_overrides || {});
+    const toolRows = s.tools.map((t) => {
+      const ov = overrides[t.name] || {};
+      const riskSel = el("select", { class: "input", onchange: (e) => {
+        overrides[t.name] = { ...(overrides[t.name] || {}) };
+        if (e.target.value === "") delete overrides[t.name].risk; else overrides[t.name].risk = +e.target.value;
+      } }, el("option", { value: "" }, `авто (${t.read_only ? "чтение → L0" : `L${s.default_risk}`})`),
+        RISK.map((r, i) => el("option", { value: i, selected: ov.risk === i }, r)));
+      return el("tr", {},
+        el("td", {}, el("input", { type: "checkbox", checked: ov.enabled !== false, onchange: (e) => {
+          overrides[t.name] = { ...(overrides[t.name] || {}), enabled: e.target.checked };
+        } })),
+        el("td", {}, el("strong", {}, t.name), t.read_only ? " " : null, t.read_only ? pill("только чтение", "ok") : null,
+          el("div", { class: "muted small" }, t.description)),
+        el("td", {}, t.risk == null ? "—" : pill(RISK[t.risk], t.risk >= 3 ? "err" : t.risk === 2 ? "warn" : "ok")),
+        el("td", {}, riskSel));
+    });
+    const envBox = el("textarea", { rows: 3, placeholder: "KEY=значение — по одной на строку. Пусто — не менять.", spellcheck: "false" });
+    const act = (label, fn, cls = "ghost small") => el("button", { class: cls, onclick: async () => { try { await fn(); } catch (e) { toast(e.message, true); } } }, label);
+    return el("div", { class: "card" },
+      el("div", { class: "card-head" }, el("h3", {}, s.name), el("span", { class: "mono muted" }, `mcp.${s.slug}.*`), statusPill(s),
+        act("Переподключить", async () => { await post(`/api/v1/admin/mcp/${s.id}/reconnect`); toast("Переподключено"); loadMcp(); }),
+        act(s.enabled ? "Выключить" : "Включить", async () => {
+          await api(`/api/v1/admin/mcp/${s.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !s.enabled }) }); loadMcp(); }),
+        act("Удалить", async () => {
+          if (!confirm(`Удалить расширение «${s.name}» и его права?`)) return;
+          await api(`/api/v1/admin/mcp/${s.id}`, { method: "DELETE" }); toast("Удалено"); loadMcp(); })),
+      el("div", { class: "kv" },
+        el("div", { class: "k" }, "Запуск"), el("div", { class: "mono small" }, s.transport === "stdio" ? [s.command, ...s.args].join(" ") : s.url),
+        el("div", { class: "k" }, "Сервер"), el("div", {}, s.server_info || "—"),
+        el("div", { class: "k" }, "Переменные"), el("div", {}, s.env_keys.length ? s.env_keys.join(", ") + " (значения скрыты)" : "—"),
+        s.error ? el("div", { class: "k" }, "Ошибка") : null, s.error ? el("div", { class: "error small" }, s.error) : null),
+      s.tools.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Вкл"), el("th", {}, "Инструмент"), el("th", {}, "Риск сейчас"), el("th", {}, "Переопределить риск"))),
+        el("tbody", {}, toolRows)) : null,
+      el("div", { class: "row" },
+        s.tools.length ? act("Сохранить настройки инструментов", async () => {
+          await api(`/api/v1/admin/mcp/${s.id}`, { method: "PATCH", body: JSON.stringify({ tool_overrides: overrides }) });
+          toast("Сохранено"); loadMcp(); }, "primary small") : null,
+        el("span", { class: "spacer" })),
+      el("details", {}, el("summary", { class: "small" }, "Заменить переменные окружения (ключи API)"),
+        envBox, act("Сохранить переменные", async () => {
+          const env = parseEnv(envBox.value);
+          if (!Object.keys(env).length && !confirm("Очистить все переменные?")) return;
+          await api(`/api/v1/admin/mcp/${s.id}`, { method: "PATCH", body: JSON.stringify({ env }) }); toast("Переменные сохранены, сервер переподключён"); loadMcp();
+        }, "small")));
+  });
+
+  const f = {
+    name: el("input", { placeholder: "Например: GitHub" }), slug: el("input", { placeholder: "github" }),
+    transport: el("select", { class: "input" }, el("option", { value: "stdio" }, "stdio — запуск программы"), el("option", { value: "http" }, "http — удалённый сервер")),
+    command: el("input", { placeholder: "docker  или  npx  или  python" }),
+    args: el("textarea", { rows: 3, placeholder: "аргументы, по одному на строку" , spellcheck: "false" }),
+    url: el("input", { placeholder: "https://…/mcp" }),
+    env: el("textarea", { rows: 2, placeholder: "GITHUB_TOKEN=…", spellcheck: "false" }),
+    risk: el("select", { class: "input" }, RISK.map((r, i) => el("option", { value: i, selected: i === 2 }, r))),
+    grant: el("input", { type: "checkbox", checked: true }),
+  };
+  $("mcp").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Подключить расширение"),
+      el("p", { class: "muted small" }, "MCP-сервер добавляет ассистенту новые инструменты (GitHub, Notion, браузер и т.д.). Сторонние программы безопаснее запускать в Docker: команда ", el("code", {}, "docker"), ", аргументы ", el("code", {}, "run -i --rm <образ>"), ". Всё, что возвращает расширение, считается недоверенным контентом."),
+      el("div", { class: "form" },
+        field("Название", f.name), field("Код (латиница)", f.slug, "инструменты будут называться mcp.<код>.*"),
+        field("Транспорт", f.transport), field("Риск по умолчанию", f.risk, "для инструментов без пометки «только чтение»"),
+        field("Команда (stdio)", f.command), field("Адрес (http)", f.url),
+        el("label", { class: "field full" }, el("span", {}, "Аргументы (stdio)"), f.args),
+        el("label", { class: "field full" }, el("span", {}, "Переменные окружения (хранятся зашифрованными)"), f.env),
+        el("label", { class: "switch field full" }, f.grant, "Дать секретарю доступ: чтение — сразу, остальное — через подтверждение")),
+      el("div", { class: "row end" }, el("button", { class: "primary", onclick: async () => {
+        const body = { name: f.name.value.trim(), slug: f.slug.value.trim(), transport: f.transport.value,
+          command: f.command.value.trim(), args: f.args.value.split("\n").map((x) => x.trim()).filter(Boolean),
+          url: f.url.value.trim(), env: parseEnv(f.env.value), default_risk: +f.risk.value, grant_secretary: f.grant.checked };
+        try {
+          const s = await post("/api/v1/admin/mcp", body);
+          toast(s.status === "connected" ? `Подключено: ${s.tools.length} инструментов` : `Добавлено, но не подключилось: ${s.error || s.status}`, s.status !== "connected");
+          loadMcp();
+        } catch (e) { toast(e.message, true); }
+      } }, "Подключить"))),
+    ...(cards.length ? cards : [el("div", { class: "card muted" }, "Расширений пока нет.")]));
+}
+
+// ---------------------------------------------------------------- audit log
+const AUDIT_KINDS = { tool_call: "вызов инструмента", approval: "решение по подтверждению", config: "настройки",
+  secret: "ключи", device: "устройства", kill_switch: "стоп-кран", mcp: "расширения", chat_delete: "удаление чата", server_start: "запуск сервера" };
+
+async function loadAudit(append = false) {
+  const kind = S.auditKind || "";
+  const items = await api(`/api/v1/admin/audit?limit=100${kind ? `&kind=${kind}` : ""}${append && S.auditBefore ? `&before_id=${S.auditBefore}` : ""}`);
+  const rows = items.map((i) => el("tr", { class: "audit-row" },
+    el("td", { class: "nowrap" }, fmtDT(i.at)), el("td", { class: "mono" }, i.actor),
+    el("td", {}, AUDIT_KINDS[i.kind] || i.kind), el("td", { class: "mono" }, i.target ? toolName(i.target) : ""),
+    el("td", {}, i.status ? pill(TOOL_STATUS[i.status] || i.status, { done: "ok", approved: "ok", failed: "err", denied: "err", rejected: "err", needs_approval: "warn", awaiting_approval: "warn", engaged: "err" }[i.status] || "") : ""),
+    el("td", {}, i.risk == null ? "" : `L${i.risk}`),
+    el("td", {}, Object.keys(i.details || {}).length ? el("details", {}, el("summary", { class: "small" }, "подробнее"),
+      el("pre", { class: "small" }, JSON.stringify(i.details, null, 2)), el("div", { class: "hash" }, `#${i.id} · ${i.hash.slice(0, 16)}…`)) : el("span", { class: "hash" }, `#${i.id}`))));
+  if (items.length) S.auditBefore = items[items.length - 1].id;
+  if (!append) {
+    const sel = el("select", { class: "input inline", onchange: (e) => { S.auditKind = e.target.value; S.auditBefore = null; loadAudit(); } },
+      el("option", { value: "" }, "все"), Object.entries(AUDIT_KINDS).map(([v, l]) => el("option", { value: v, selected: v === kind }, l)));
+    const verifyOut = el("span", { class: "small" });
+    S.auditBody = el("tbody");
+    S.auditMore = el("button", { class: "ghost", onclick: () => loadAudit(true) }, "Показать ещё");
+    $("audit").replaceChildren(
+      el("div", { class: "row" }, el("label", {}, "Тип", sel), el("span", { class: "spacer" }), verifyOut,
+        el("button", { onclick: async () => {
+          verifyOut.textContent = "Проверяю…";
+          const v = await api("/api/v1/admin/audit/verify");
+          verifyOut.replaceChildren(v.ok ? pill(`цепочка цела · проверено записей: ${v.checked}`, "ok")
+            : pill(`НАРУШЕНА на записи #${v.broken_at} (проверено ${v.checked})`, "err"));
+        } }, "Проверить целостность")),
+      el("p", { class: "muted small" }, "Журнал только дополняется. Каждая запись содержит хэш предыдущей: если кто-то изменит или удалит запись в базе, проверка целостности это покажет."),
+      el("div", { class: "card" }, el("table", { class: "table" }, el("thead", {}, el("tr", {},
+        ["Время", "Кто", "Что", "Объект", "Итог", "Риск", ""].map((h) => el("th", {}, h)))), S.auditBody)),
+      el("div", { class: "row" }, S.auditMore));
+  }
+  S.auditBody.append(...rows);
+  if (!append && !rows.length) S.auditBody.append(el("tr", {}, el("td", { colspan: 7, class: "muted" }, "Записей нет.")));
+  S.auditMore.hidden = items.length < 100;
+}
+
+// ---------------------------------------------------------------- WebSocket
+function connectWs() {
+  if (!S.token) return;
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/session`);
+  S.ws = ws;
+  ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: S.token }));
+  ws.onmessage = (m) => {
+    let ev;
+    try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type === "ready") {
+      S.retry = 0;
+      $("conn").classList.add("on");
+      const after = S.wsSeq || ev.last_seq;
+      S.wsSeq = after;
+      ws.send(JSON.stringify({ type: "subscribe", after_seq: after }));
+    } else if (ev.seq) handleEvent(ev);
+  };
+  ws.onclose = (e) => {
+    $("conn").classList.remove("on");
+    if (e.code === 4401) { logout("Токен недействителен."); return; }
+    if (!S.token) return;
+    setTimeout(connectWs, Math.min(15000, 500 * 2 ** S.retry++));
+  };
+}
+
+// ---------------------------------------------------------------- tasks (client)
+const TASK_STATUS = { planned: ["запланирована", ""], in_progress: ["в работе", "info"], waiting: ["ждёт", "warn"],
+  done: ["сделана", "ok"], cancelled: ["отменена", ""] };
+const TASK_ORIGIN = { user: "вручную", chat: "из чата", intent: "из предложения", automation: "автоматизация" };
+const PRIORITY = { 1: ["высокий", "err"], 2: ["обычный", ""], 3: ["низкий", ""] };
+const toLocalInput = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+};
+const fromLocalInput = (v) => (v ? new Date(v).toISOString() : null);
+
+async function refreshTasksBadge() {
+  try {
+    const c = await api("/api/v1/tasks/summary");
+    const n = (c.overdue || 0) + (c.suggested || 0);
+    $("tasks-badge").hidden = !n;
+    $("tasks-badge").textContent = String(n);
+  } catch { /* best-effort */ }
+}
+
+function taskForm(t, onSaved) {
+  const f = {
+    title: el("input", { value: t?.title || "", placeholder: "Что сделать", maxlength: 300 }),
+    due: el("input", { type: "datetime-local", value: toLocalInput(t?.due_at) }),
+    remind: el("input", { type: "datetime-local", value: toLocalInput(t?.remind_at) }),
+    project: el("input", { value: t?.project || "", placeholder: "без проекта", list: "project-list" }),
+    priority: el("select", { class: "input" }, [1, 2, 3].map((p) => el("option", { value: p, selected: (t?.priority || 2) === p }, PRIORITY[p][0]))),
+    notes: el("textarea", { rows: 3, placeholder: "Заметки" }, t?.notes || ""),
+  };
+  const save = async () => {
+    const title = f.title.value.trim();
+    if (!title) return toast("Укажите, что сделать", true);
+    const body = { title, notes: f.notes.value, project: f.project.value.trim() || undefined, priority: Number(f.priority.value) };
+    const due = fromLocalInput(f.due.value), remind = fromLocalInput(f.remind.value);
+    try {
+      if (t) {
+        Object.assign(body, { due_at: due, remind_at: remind, clear_due: !due, clear_remind: !remind });
+        await api(`/api/v1/tasks/${t.id}`, { method: "PATCH", body: JSON.stringify(body) });
+        toast("Задача сохранена");
+      } else {
+        Object.assign(body, { due_at: due, remind_at: remind });
+        await post("/api/v1/tasks", body);
+        toast(remind ? "Задача создана, напоминание запланировано" : "Задача создана");
+      }
+      onSaved();
+    } catch (e) { toast(e.message, true); }
+  };
+  f.title.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  const full = (n) => { n.classList.add("full"); return n; };
+  return el("div", { class: "form" },
+    full(field("Задача", f.title)),
+    field("Срок", f.due), field("Напомнить", f.remind, "придёт уведомление в панель и Telegram"),
+    field("Проект", f.project), field("Приоритет", f.priority),
+    t ? full(field("Заметки", f.notes)) : null,
+    el("div", { class: "row full" }, el("span", { class: "spacer" }), el("button", { class: "primary", onclick: save }, t ? "Сохранить" : "Добавить")));
+}
+
+function editTask(t) {
+  $("drawer-body").replaceChildren(el("h3", {}, "Задача"),
+    taskForm(t, () => { $("drawer").hidden = true; loadTasks(); }),
+    el("div", { class: "kv" },
+      el("div", { class: "k" }, "Создана"), el("div", {}, `${fmtDT(t.created_at)} · ${TASK_ORIGIN[t.origin] || t.origin}`),
+      t.reminded_at ? [el("div", { class: "k" }, "Напоминание отправлено"), el("div", {}, fmtDT(t.reminded_at))] : [],
+      t.source_chat_id ? [el("div", { class: "k" }, "Источник"), el("div", {}, el("button", { class: "ghost small", onclick: () => { $("drawer").hidden = true; setView("chat"); openChat(t.source_chat_id); } }, "открыть чат"))] : []));
+  $("drawer").hidden = false;
+}
+
+async function setTaskStatus(t, status) {
+  try {
+    await api(`/api/v1/tasks/${t.id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+    toast(status === "done" ? "Готово ✓" : "Статус изменён");
+    loadTasks();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function decideIntent(i, action, extra = {}) {
+  try {
+    await post(`/api/v1/intents/${i.id}`, { action, ...extra });
+    toast({ accept: "Добавлено в задачи", dismiss: "Скрыто", snooze: "Отложено на неделю" }[action]);
+    loadTasks();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadTasks() {
+  const filter = S.taskFilter || "open";
+  const [items, summary, intents] = await Promise.all([
+    api(`/api/v1/tasks?status=${filter}${S.taskProject ? `&project_id=${S.taskProject}` : ""}`),
+    api("/api/v1/tasks/summary"), api("/api/v1/intents")]);
+  refreshTasksBadge();
+  const now = Date.now();
+  const sel = el("select", { class: "input inline", onchange: (e) => { S.taskFilter = e.target.value; loadTasks(); } },
+    [["open", "открытые"], ["done", "сделанные"], ["cancelled", "отменённые"], ["all", "все"]]
+      .map(([v, l]) => el("option", { value: v, selected: v === filter }, l)));
+  const proj = el("select", { class: "input inline", onchange: (e) => { S.taskProject = e.target.value; loadTasks(); } },
+    el("option", { value: "" }, "все проекты"),
+    summary.projects.map((p) => el("option", { value: p.id, selected: p.id === S.taskProject }, `${p.name} (${p.open_tasks})`)));
+
+  const intentCards = intents.map((i) => {
+    const title = el("input", { value: i.title, maxlength: 300 });
+    const due = el("input", { type: "datetime-local", value: toLocalInput(i.due_at) });
+    return el("div", { class: "approval" },
+      el("div", { class: "row" }, el("strong", {}, "Похоже на задачу"), i.due_hint ? pill(i.due_hint, "info") : null,
+        i.project ? pill(i.project) : null, el("span", { class: "spacer" }),
+        el("span", { class: "muted small" }, `уверенность ${Math.round((i.confidence || 0) * 100)}% · ${fmtDT(i.created_at)}`)),
+      i.quote ? el("div", { class: "expl" }, `«${i.quote}»`) : null,
+      el("div", { class: "form" }, field("Название", title), field("Срок", due)),
+      el("div", { class: "row" },
+        i.source_chat_id ? el("button", { class: "ghost small", onclick: () => { setView("chat"); openChat(i.source_chat_id); } }, "из чата") : null,
+        el("span", { class: "spacer" }),
+        el("button", { class: "ghost", onclick: () => decideIntent(i, "dismiss") }, "Не нужно"),
+        el("button", { class: "ghost", onclick: () => decideIntent(i, "snooze", { snooze_days: 7 }) }, "Позже"),
+        el("button", { class: "primary", onclick: () => decideIntent(i, "accept", { title: title.value.trim() || undefined, due_at: fromLocalInput(due.value) }) }, "В задачи")));
+  });
+
+  const rows = items.map((t) => {
+    const open = ["planned", "in_progress", "waiting"].includes(t.status);
+    const overdue = open && t.due_at && new Date(t.due_at).getTime() < now;
+    const [stText, stKind] = TASK_STATUS[t.status] || [t.status, ""];
+    return el("div", { class: `task ${open ? "" : "closed"}` },
+      el("input", { type: "checkbox", checked: t.status === "done", title: open ? "Отметить сделанной" : "Вернуть в работу",
+        onchange: (e) => setTaskStatus(t, e.target.checked ? "done" : "planned") }),
+      el("div", { class: "task-main" },
+        el("div", { class: "task-title", onclick: () => editTask(t) }, t.title),
+        el("div", { class: "row small muted" },
+          t.project ? pill(t.project) : null,
+          t.priority !== 2 ? pill(PRIORITY[t.priority][0], PRIORITY[t.priority][1]) : null,
+          t.status !== "planned" ? pill(stText, stKind) : null,
+          t.due_at ? el("span", { class: overdue ? "error" : "" }, `${overdue ? "просрочено · " : "срок "}${fmtDT(t.due_at)}`) : null,
+          t.remind_at && open && !t.reminded_at ? el("span", {}, `🔔 ${fmtDT(t.remind_at)}`) : null,
+          t.origin !== "user" ? el("span", {}, TASK_ORIGIN[t.origin] || t.origin) : null,
+          t.notes ? el("span", { title: t.notes }, "📝") : null)),
+      open ? el("div", { class: "task-actions" },
+        t.status !== "in_progress" ? el("button", { class: "ghost small", onclick: () => setTaskStatus(t, "in_progress") }, "в работу") : null,
+        el("button", { class: "ghost small", onclick: () => editTask(t) }, "изменить"),
+        el("button", { class: "ghost small", onclick: () => setTaskStatus(t, "cancelled") }, "отменить")) : null);
+  });
+
+  const stat = (label, v, kind = "") => el("div", { class: `kpi ${kind}` }, el("div", { class: "l" }, label), el("div", { class: "v" }, String(v ?? 0)));
+  $("tasks").replaceChildren(
+    el("datalist", { id: "project-list" }, summary.projects.map((p) => el("option", { value: p.name }))),
+    el("div", { class: "kpis" }, stat("открыто", summary.open), stat("на сегодня", summary.today),
+      stat("просрочено", summary.overdue, summary.overdue ? "err" : ""), stat("предложено", summary.suggested, summary.suggested ? "warn" : "")),
+    el("div", { class: "card" }, el("h3", {}, "Новая задача"), taskForm(null, loadTasks),
+      el("p", { class: "muted small" }, "Можно и словами в чате: «напомни завтра в 10 позвонить в банк» — ассистент сам создаст задачу.")),
+    intentCards.length ? el("div", { class: "card" }, el("h3", {}, `Предложено из разговоров · ${intentCards.length}`),
+      el("p", { class: "muted small" }, "Ассистент заметил в чатах намерения, но не уверен, что это задачи. Решите сами — без вашего «да» они в список не попадут."),
+      ...intentCards) : "",
+    el("div", { class: "card" },
+      el("div", { class: "row" }, el("h3", {}, "Задачи"), el("span", { class: "spacer" }), proj, sel),
+      rows.length ? el("div", { class: "task-list" }, rows) : el("div", { class: "muted" }, filter === "open" ? "Открытых задач нет." : "Пусто.")));
+}
+
+// ---------------------------------------------------------------- notifications (client)
+async function refreshNotifBadge() {
+  try {
+    const r = await api("/api/v1/notifications?limit=1");
+    $("notif-badge").hidden = !r.unread;
+    $("notif-badge").textContent = String(r.unread);
+  } catch { /* best-effort */ }
+}
+
+function followLink(link) {
+  if (!link) return;
+  const m = link.match(/^#chat\/(.+)$/);
+  if (m) { setView("chat"); openChat(m[1]); return; }
+  const v = link.slice(1);
+  if (VIEWS[v]) setView(v);
+}
+
+async function loadNotifications() {
+  const r = await api("/api/v1/notifications?limit=100");
+  topActionOnce("Прочитать все", async () => { await post("/api/v1/notifications/read", {}); loadNotifications(); });
+  const KIND = { reminder: "⏰", automation: "🤖", digest: "☀", approval: "✋", test: "🔔" };
+  const items = r.items.map((n) => el("div", { class: `notif ${n.read_at ? "" : "unread"}` },
+    el("div", { class: "row" }, el("span", {}, KIND[n.kind] || "🔔"), el("strong", {}, n.title), el("span", { class: "spacer" }),
+      n.channels?.telegram && !n.channels.telegram.skipped ? pill(n.channels.telegram.ok ? "Telegram ✓" : "Telegram ✗", n.channels.telegram.ok ? "ok" : "err") : null,
+      el("span", { class: "muted small" }, fmtDT(n.created_at))),
+    n.body ? el("div", { class: "msg-body" }) : null,
+    el("div", { class: "row small" },
+      n.link ? el("button", { class: "ghost small", onclick: () => followLink(n.link) }, "открыть") : null,
+      n.read_at ? null : el("button", { class: "ghost small", onclick: async () => { await post("/api/v1/notifications/read", { ids: [n.id] }); loadNotifications(); } }, "прочитано"))));
+  r.items.forEach((n, i) => { const b = items[i].querySelector(".msg-body"); if (b) b.innerHTML = renderMarkdown(n.body); });
+  $("notifications").replaceChildren(
+    el("p", { class: "muted small" }, "Напоминания, результаты автоматизаций, утренний дайджест и запросы подтверждений. Если подключён Telegram — они дублируются туда."),
+    ...(items.length ? items : [el("div", { class: "card muted" }, "Уведомлений пока нет.")]));
+  refreshNotifBadge();
+}
+
+function onNotification(d) {
+  refreshNotifBadge();
+  if (d.kind === "reminder" || d.kind === "digest") refreshTasksBadge();
+  toast(`🔔 ${d.title}`);
+  if (S.view === "notifications") loadNotifications();
+  if (S.view === "tasks") loadTasks();
+  if (S.view === "automations") loadAutomations();
+  try {
+    if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+      const n = new Notification(d.title, { body: (d.body || "").slice(0, 300), tag: d.id });
+      n.onclick = () => { window.focus(); followLink(d.link); };
+    }
+  } catch { /* not supported */ }
+}
+
+// ---------------------------------------------------------------- automations (admin)
+const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+const NOTIFY = { always: "всегда присылать результат", on_change: "только если результат изменился", never: "не присылать (смотреть в чате)" };
+const JOB_STATUS = { queued: ["в очереди", "info"], running: ["выполняется", "info"], done: ["готово", "ok"], failed: ["ошибка", "err"], dead: ["сдалась", "err"] };
+
+function scheduleEditor(spec) {
+  spec = spec || { type: "daily", time: "09:00" };
+  const type = el("select", { class: "input" }, [["daily", "каждый день"], ["weekly", "по дням недели"], ["interval", "каждые N минут"], ["once", "один раз"]]
+    .map(([v, l]) => el("option", { value: v, selected: v === spec.type }, l)));
+  const time = el("input", { type: "time", value: spec.time || "09:00" });
+  const minutes = el("input", { type: "number", min: 5, step: 5, value: spec.minutes || 60 });
+  const at = el("input", { type: "datetime-local", value: spec.at ? spec.at.slice(0, 16) : "" });
+  const days = DAYS.map((d, i) => el("label", { class: "chip" }, el("input", { type: "checkbox", checked: (spec.days || [0, 1, 2, 3, 4]).includes(i) }), d));
+  const parts = { time: field("Время", time), minutes: field("Интервал, мин", minutes, "не чаще раза в 5 минут"),
+    at: field("Когда", at, "местное время сервера"), days: el("div", { class: "row" }, days) };
+  const box = el("div", { class: "form field full" });
+  const render = () => {
+    const t = type.value;
+    box.replaceChildren(field("Расписание", type),
+      t === "daily" ? parts.time : t === "interval" ? parts.minutes : t === "once" ? parts.at : el("div", {}, parts.time, parts.days));
+  };
+  type.addEventListener("change", render);
+  render();
+  return { node: box, value: () => {
+    const t = type.value;
+    if (t === "daily") return { type: t, time: time.value };
+    if (t === "interval") return { type: t, minutes: Number(minutes.value) };
+    if (t === "once") return { type: t, at: at.value };
+    return { type: t, time: time.value, days: days.map((d, i) => (d.querySelector("input").checked ? i : -1)).filter((i) => i >= 0) };
+  } };
+}
+
+function automationForm(a, onSaved) {
+  const title = el("input", { value: a?.title || "", placeholder: "Например: Курс доллара", maxlength: 200 });
+  const instruction = el("textarea", { rows: 4, placeholder: "Что сделать и что прислать. Например: «Найди курс USD/RUB ЦБ на сегодня и пришли одной строкой»." }, a?.instruction || "");
+  const sched = scheduleEditor(a?.schedule);
+  const notify = el("select", { class: "input" }, Object.entries(NOTIFY).map(([v, l]) => el("option", { value: v, selected: v === (a?.notify || "always") }, l)));
+  const save = async () => {
+    const body = { title: title.value.trim(), instruction: instruction.value.trim(), schedule: sched.value(), notify: notify.value };
+    if (!body.title || body.instruction.length < 5) return toast("Заполните название и поручение", true);
+    try {
+      if (a) await api(`/api/v1/admin/automations/${a.id}`, { method: "PATCH", body: JSON.stringify(body) });
+      else await post("/api/v1/admin/automations", body);
+      toast(a ? "Автоматизация сохранена" : "Автоматизация создана");
+      onSaved();
+    } catch (e) { toast(e.message, true); }
+  };
+  const full = (n) => { n.classList.add("full"); return n; };
+  return el("div", { class: "form" }, full(field("Название", title)), full(field("Поручение ассистенту", instruction,
+    "Выполняется как обычный запрос, но без вас: с доступом только к чтению интернета и рабочей папки, без удаления и отправки. Всё, что требует подтверждения, придёт во «Входящие».")),
+  sched.node, full(field("Уведомление", notify)),
+  el("div", { class: "row full" }, el("span", { class: "spacer" }), el("button", { class: "primary", onclick: save }, a ? "Сохранить" : "Создать")));
+}
+
+function editAutomation(a) {
+  $("drawer-body").replaceChildren(el("h3", {}, "Автоматизация"), automationForm(a, () => { $("drawer").hidden = true; loadAutomations(); }));
+  $("drawer").hidden = false;
+}
+
+async function loadAutomations() {
+  topActionOnce("Обновить", loadAutomations);
+  const [items, jobs] = await Promise.all([api("/api/v1/admin/automations"), api("/api/v1/admin/jobs?limit=25")]);
+  const cards = items.map((a) => el("div", { class: "approval" },
+    el("div", { class: "row" }, el("strong", {}, a.title), pill(a.schedule_text, "info"), el("span", { class: "spacer" }),
+      el("label", { class: "switch" }, el("input", { type: "checkbox", checked: a.enabled, onchange: async (e) => {
+        try { await api(`/api/v1/admin/automations/${a.id}`, { method: "PATCH", body: JSON.stringify({ enabled: e.target.checked }) }); toast(e.target.checked ? "Включена" : "Выключена"); loadAutomations(); }
+        catch (err) { toast(err.message, true); }
+      } }), "включена")),
+    el("div", { class: "small" }, a.instruction),
+    el("div", { class: "row small muted" },
+      el("span", {}, `следующий запуск: ${a.enabled ? fmtDT(a.next_run_at) : "—"}`),
+      el("span", {}, `последний: ${fmtDT(a.last_run_at)}`),
+      a.last_status ? pill(RUN_STATUS[a.last_status] || a.last_status, RUN_PILL[a.last_status] || "") : null,
+      el("span", {}, NOTIFY[a.notify])),
+    el("div", { class: "row" },
+      a.chat_id ? el("button", { class: "ghost small", onclick: () => { setView("chat"); openChat(a.chat_id); } }, "история запусков") : null,
+      el("span", { class: "spacer" }),
+      el("button", { class: "ghost small", onclick: () => editAutomation(a) }, "изменить"),
+      el("button", { class: "ghost small", onclick: async () => {
+        if (!confirm(`Удалить автоматизацию «${a.title}»? Чат с историей останется.`)) return;
+        await api(`/api/v1/admin/automations/${a.id}`, { method: "DELETE" }); toast("Удалено"); loadAutomations();
+      } }, "удалить"),
+      el("button", { class: "small", onclick: async () => {
+        try { await post(`/api/v1/admin/automations/${a.id}/run`); toast("Запущено — результат придёт уведомлением"); setTimeout(loadAutomations, 1500); }
+        catch (e) { toast(e.message, true); }
+      } }, "Запустить сейчас"))));
+  const JOB_KIND = { automation: "автоматизация", reminder: "напоминание", digest: "дайджест", "memory.extract": "разбор памяти", "memory.maintenance": "обслуживание памяти" };
+  const jobRows = jobs.map((j) => {
+    const [t, k] = JOB_STATUS[j.status] || [j.status, ""];
+    return el("tr", {}, el("td", { class: "nowrap" }, fmtDT(j.created_at)), el("td", {}, JOB_KIND[j.kind] || j.kind),
+      el("td", {}, pill(t, k)), el("td", {}, `${j.attempts}/${j.max_attempts}`),
+      el("td", { class: "small" }, j.error ? el("span", { class: "error" }, j.error.slice(0, 200))
+        : j.result?.run_id ? el("button", { class: "ghost small", onclick: () => openRun(j.result.run_id) }, "ход") : j.status === "queued" ? `после ${fmtDT(j.run_after)}` : ""));
+  });
+  $("automations").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Новая автоматизация"), automationForm(null, loadAutomations),
+      el("p", { class: "muted small" }, "Можно и словами в чате: «каждое утро в 9 присылай погоду в Казани».")),
+    ...(cards.length ? cards : [el("div", { class: "card muted" }, "Автоматизаций пока нет.")]),
+    el("div", { class: "card" }, el("div", { class: "row" }, el("h3", {}, "Фоновая очередь"), el("span", { class: "spacer" }),
+      el("button", { class: "ghost small", onclick: async () => { await post("/api/v1/admin/digest/send"); toast("Дайджест отправлен"); } }, "Прислать дайджест сейчас")),
+    jobRows.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Создано", "Что", "Статус", "Попытки", ""].map((h) => el("th", {}, h)))), el("tbody", {}, jobRows))
+      : el("div", { class: "muted" }, "Очередь пуста.")));
+}
+
+// ---------------------------------------------------------------- Telegram (admin, in «Система»)
+async function telegramCard() {
+  let s;
+  try { s = await api("/api/v1/admin/telegram"); } catch (e) { return el("div", { class: "card error" }, e.message); }
+  const card = el("div", { class: "card" });
+  const token = el("input", { type: "password", placeholder: "123456789:AA… — токен от @BotFather", autocomplete: "off" });
+  const codeBox = el("div");
+  const refresh = async () => card.replaceWith(await telegramCard());
+  const head = el("div", { class: "card-head" }, el("h3", {}, "Telegram"),
+    !s.configured ? pill("не настроен") : s.linked ? pill(`привязан${s.linked_user ? ` · @${s.linked_user}` : ""}`, "ok") : pill("бот есть, не привязан", "warn"));
+  const parts = [head];
+  if (!s.configured) {
+    parts.push(el("p", { class: "small" }, "1) В Telegram откройте @BotFather → /newbot → получите токен. 2) Вставьте его сюда. 3) Привяжите свой аккаунт кодом. После этого напоминания, дайджест и запросы подтверждений будут приходить в Telegram, а боту можно писать как в чат."),
+      el("div", { class: "row" }, token, el("button", { class: "primary", onclick: async () => {
+        if (!token.value.trim()) return toast("Вставьте токен", true);
+        try { await put("/api/v1/admin/telegram/token", { token: token.value.trim() }); toast("Бот подключён"); refresh(); }
+        catch (e) { toast(e.message, true); }
+      } }, "Подключить")));
+  } else {
+    parts.push(el("div", { class: "kv" },
+      el("div", { class: "k" }, "Бот"), el("div", {}, s.bot ? el("a", { href: `https://t.me/${s.bot}`, target: "_blank", rel: "noopener noreferrer" }, `@${s.bot}`) : "—"),
+      el("div", { class: "k" }, "Опрос"), el("div", {}, s.running ? pill("работает", "ok") : pill("остановлен", "err")),
+      s.linked_at ? [el("div", { class: "k" }, "Привязан"), el("div", {}, fmtDT(s.linked_at))] : [],
+      s.last_error ? [el("div", { class: "k" }, "Ошибка"), el("div", { class: "error small" }, s.last_error)] : []));
+    parts.push(codeBox, el("div", { class: "row" },
+      el("button", { class: s.linked ? "ghost small" : "primary", onclick: async () => {
+        try {
+          const r = await post("/api/v1/admin/telegram/link-code");
+          codeBox.replaceChildren(el("div", { class: "secret-box" },
+            el("span", {}, "Отправьте боту (код действует 15 минут):"), el("code", {}, `/start ${r.code}`),
+            r.bot ? el("a", { href: `https://t.me/${r.bot}?start=${r.code}`, target: "_blank", rel: "noopener noreferrer" }, "открыть бота") : null,
+            el("button", { class: "small", onclick: refresh }, "Я отправил")));
+        } catch (e) { toast(e.message, true); }
+      } }, s.linked ? "Перепривязать" : "Привязать аккаунт"),
+      s.linked ? el("button", { class: "small", onclick: async () => {
+        const r = await post("/api/v1/admin/telegram/test");
+        toast(r.channels?.telegram?.ok ? "Отправлено в Telegram" : `Не доставлено: ${r.channels?.telegram?.error || "нет канала"}`, !r.channels?.telegram?.ok);
+      } }, "Проверить") : null,
+      el("span", { class: "spacer" }),
+      s.linked ? el("button", { class: "ghost small", onclick: async () => {
+        if (!confirm("Отвязать Telegram? Уведомления перестанут туда приходить.")) return;
+        await api("/api/v1/admin/telegram/link", { method: "DELETE" }); refresh();
+      } }, "Отвязать") : null,
+      el("button", { class: "ghost small", onclick: async () => {
+        if (!confirm("Удалить токен бота? Бот перестанет работать.")) return;
+        await api("/api/v1/admin/telegram/token", { method: "DELETE" }); refresh();
+      } }, "Удалить токен")),
+    el("p", { class: "muted small" }, "В боте: просто пишите — это чат с ассистентом; /stop — стоп-кран; кнопки «Разрешить/Отклонить» — подтверждения действий."));
+  }
+  card.append(...parts);
+  return card;
+}
+
+// ---------------------------------------------------------------- run details
+async function openRun(runId) {
+  const run = await api(`/api/v1/runs/${runId}`);
+  const u = run.usage || {};
+  const kv = (k, v) => [el("div", { class: "k" }, k), el("div", {}, v)];
+  const steps = run.steps.map((s) => {
+    const d = s.data || {};
+    const title = s.kind === "llm" ? `LLM · ${d.model || "—"}${d.tool_calls?.length ? ` → ${d.tool_calls.join(", ")}` : ""}`
+      : `Инструмент · ${toolName(d.tool)}`;
+    const detail = [d.args && `Аргументы: ${d.args}`, d.reason && `Причина: ${d.reason}`,
+      d.result && `Результат:\n${d.result}`, d.error && `Ошибка: ${d.error}`].filter(Boolean).join("\n\n");
+    return el("div", { class: "step" }, el("div", {}, el("strong", {}, `${s.idx + 1}. ${title}`), " ",
+      pill(TOOL_STATUS[s.status] || RUN_STATUS[s.status] || s.status, s.status === "failed" ? "err" : s.status === "needs_approval" ? "warn" : ""),
+      d.untrusted ? pill("недоверенный контент", "warn") : null), detail ? el("pre", {}, detail) : null);
+  });
+  $("drawer-body").replaceChildren(
+    el("div", { class: "kv" }, kv("Статус", pill(RUN_STATUS[run.status] || run.status, RUN_PILL[run.status] || "")),
+      kv("Начат", fmtDT(run.created_at)), kv("Завершён", fmtDT(run.finished_at)), kv("Субъект", run.principal),
+      kv("Вызовов LLM", String(u.llm_calls ?? 0)), kv("Токены вх/вых", `${num(u.prompt_tokens)} / ${num(u.completion_tokens)}`),
+      kv("Стоимость", money(u.cost_usd)), kv("Недоверенный контент", run.tainted ? "да" : "нет"),
+      run.error ? kv("Ошибка", el("span", { class: "error" }, run.error)) : []),
+    el("h4", {}, "Шаги"), ...(steps.length ? steps : [el("div", { class: "muted" }, "Шагов нет.")]));
+  $("drawer").hidden = false;
+}
+
+// ---------------------------------------------------------------- layout helpers
+const isNearBottom = () => { const b = $("messages"); return b.scrollHeight - b.scrollTop - b.clientHeight < 120; };
+function scrollDown(force) { const b = $("messages"); if (force || isNearBottom()) b.scrollTop = b.scrollHeight; }
+function autoGrow() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(200, t.scrollHeight)}px`; }
+
+// ---------------------------------------------------------------- wiring
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try { await login($("login-token").value.trim()); $("login-token").value = ""; }
+  catch (err) { if (err.message !== "401") logout(`Ошибка входа: ${err.message}`); }
+});
+$("logout").addEventListener("click", () => logout());
+document.addEventListener("click", () => {
+  try { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); } catch { /* ignore */ }
+}, { once: true });
+$("new-chat").addEventListener("click", newChat);
+$("composer").addEventListener("submit", send);
+$("cancel").addEventListener("click", () => cancelRun());
+$("input").addEventListener("input", autoGrow);
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) send(e); });
+$("chat-filter").addEventListener("input", (e) => { S.chatFilter = e.target.value; renderChatList(); });
+$("menu").addEventListener("click", () => $("nav").classList.toggle("open"));
+$("drawer-close").addEventListener("click", () => { $("drawer").hidden = true; });
+$("usage-days").addEventListener("change", loadUsage);
+$("kill-release").addEventListener("click", () => setKill(false));
+document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => {
+  setView(b.dataset.view);
+  if (b.dataset.view === "chat" && S.chatId) openChat(S.chatId);
+}));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("drawer").hidden = true; });
+window.addEventListener("hashchange", () => {
+  const v = location.hash.slice(1);
+  if (S.token && VIEWS[v] && v !== S.view && (!VIEWS[v].admin || S.me?.role === "admin")) setView(v);
+});
+
+(async () => {
+  const saved = store.get();
+  if (!saved) { logout(); return; }
+  try { await login(saved); } catch (err) { if (err.message !== "401") logout(`Сервер недоступен: ${err.message}`); }
+})();

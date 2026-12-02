@@ -1,0 +1,102 @@
+[project]
+name = "coreassistant"
+version = "0.0.1"
+description = "CoreAssistant server — personal AI assistant (modular monolith)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "httpx>=0.28",
+    "websockets>=13",  # CLI debug client
+    "structlog>=24.4",
+    "jsonschema>=4.23",
+    "cryptography>=43",  # encryption of secrets entered in the admin panel
+    "tzdata>=2024.1; sys_platform == 'win32'",  # zoneinfo has no system tz database on Windows
+    # Built-in tools
+    "beautifulsoup4>=4.12",
+    "pypdf>=5.0",
+    # Database (used from stage 1)
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "aiosqlite>=0.20",
+    "ruff>=0.8",
+    "import-linter>=2.1",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["coreassistant"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC"]
+
+# Module boundaries (docs/ARCHITECTURE.md, D.1). Run: lint-imports
+[tool.importlinter]
+root_package = "coreassistant"
+
+[[tool.importlinter.contracts]]
+name = "HTTP/WS layer is the outermost layer: nothing imports coreassistant.api"
+type = "forbidden"
+source_modules = [
+    "coreassistant.agent",
+    "coreassistant.llm",
+    "coreassistant.memory",
+    "coreassistant.tasks",
+    "coreassistant.scheduler",
+    "coreassistant.monitors",
+    "coreassistant.tools",
+    "coreassistant.integrations",
+    "coreassistant.sandbox",
+    "coreassistant.voice",
+    "coreassistant.notify",
+    "coreassistant.audit",
+    "coreassistant.events",
+    "coreassistant.db",
+    "coreassistant.auth",
+]
+forbidden_modules = ["coreassistant.api"]
+
+[[tool.importlinter.contracts]]
+name = "Agent runtime knows the Tool Hub, not concrete tools or integrations"
+type = "forbidden"
+source_modules = ["coreassistant.agent"]
+forbidden_modules = ["coreassistant.tools.builtin", "coreassistant.integrations"]
+
+[[tool.importlinter.contracts]]
+name = "LLM Gateway is a leaf: it does not depend on domain modules"
+type = "forbidden"
+source_modules = ["coreassistant.llm"]
+forbidden_modules = [
+    "coreassistant.agent",
+    "coreassistant.memory",
+    "coreassistant.tasks",
+    "coreassistant.tools",
+    "coreassistant.voice",
+]
+
+[[tool.importlinter.contracts]]
+name = "Memory does not depend on the agent runtime or tools"
+type = "forbidden"
+source_modules = ["coreassistant.memory"]
+forbidden_modules = ["coreassistant.agent", "coreassistant.tools"]

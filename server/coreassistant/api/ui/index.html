@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoreAssistant</title>
+  <link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+  <!-- Login -->
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <h1>CoreAssistant</h1>
+      <p class="muted">Вставьте токен устройства. Первый токен выдаёт команда на сервере:
+        <code>python -m coreassistant.cli create-device "Имя"</code>. Остальные можно выдавать в разделе «Устройства».</p>
+      <input id="login-token" type="password" autocomplete="off" placeholder="ca_…" required>
+      <p id="login-error" class="error" hidden></p>
+      <button type="submit" class="primary">Войти</button>
+    </form>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <!-- Navigation -->
+    <aside id="nav" class="nav">
+      <div class="brand">
+        <span class="logo">CA</span><span>CoreAssistant</span>
+        <span id="conn" class="conn" title="Соединение с сервером"></span>
+      </div>
+      <div class="nav-group">Ассистент</div>
+      <button class="nav-item" data-view="chat"><span class="ico">💬</span>Чаты</button>
+      <button class="nav-item" data-view="inbox"><span class="ico">📥</span>Входящие<span id="inbox-badge" class="badge-count" hidden></span></button>
+      <button class="nav-item" data-view="tasks"><span class="ico">✅</span>Задачи<span id="tasks-badge" class="badge-count" hidden></span></button>
+      <button class="nav-item" data-view="notifications"><span class="ico">🔔</span>Уведомления<span id="notif-badge" class="badge-count" hidden></span></button>
+      <button class="nav-item" data-view="memory"><span class="ico">💭</span>Память<span id="memory-badge" class="badge-count" hidden></span></button>
+      <button class="nav-item" data-view="usage"><span class="ico">💳</span>Мои расходы</button>
+      <div class="admin-only nav-group">Администрирование</div>
+      <button class="admin-only nav-item" data-view="dashboard"><span class="ico">📊</span>Обзор</button>
+      <button class="admin-only nav-item" data-view="runs"><span class="ico">⏱</span>Ходы</button>
+      <button class="admin-only nav-item" data-view="models"><span class="ico">🧠</span>Модели и ключи</button>
+      <button class="admin-only nav-item" data-view="tools"><span class="ico">🛠</span>Инструменты и права</button>
+      <button class="admin-only nav-item" data-view="automations"><span class="ico">🤖</span>Автоматизации</button>
+      <button class="admin-only nav-item" data-view="mcp"><span class="ico">🧩</span>Расширения (MCP)</button>
+      <button class="admin-only nav-item" data-view="audit"><span class="ico">📜</span>Журнал</button>
+      <button class="admin-only nav-item" data-view="behavior"><span class="ico">⚙</span>Поведение и лимиты</button>
+      <button class="admin-only nav-item" data-view="devices"><span class="ico">🔑</span>Устройства</button>
+      <button class="admin-only nav-item" data-view="system"><span class="ico">🖥</span>Система</button>
+      <div class="nav-foot">
+        <div id="whoami" class="muted small"></div>
+        <button id="logout" class="ghost">Выйти</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="menu" class="ghost icon" aria-label="Меню">☰</button>
+        <h2 id="title">CoreAssistant</h2>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+      <div id="kill-banner" class="banner danger" hidden>
+        <strong>Стоп-кран включён.</strong> Ассистент не принимает запросы и не выполняет действия.
+        <button id="kill-release" class="admin-only">Снять стоп-кран</button>
+      </div>
+
+      <!-- Chat -->
+      <section id="view-chat" class="view chat-view">
+        <div class="chat-col">
+          <button id="new-chat" class="primary wide">+ Новый чат</button>
+          <input id="chat-filter" class="input" placeholder="Поиск по названию">
+          <ul id="chat-list" class="chat-list"></ul>
+        </div>
+        <div class="chat-main">
+          <div id="messages" class="messages">
+            <div class="empty">Выберите чат или создайте новый.</div>
+          </div>
+          <form id="composer" class="composer">
+            <textarea id="input" rows="1" placeholder="Сообщение…" title="Enter — отправить, Shift+Enter — перенос строки"></textarea>
+            <button id="cancel" type="button" class="ghost" hidden>Остановить</button>
+            <button id="send" type="submit" class="primary">Отправить</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Client usage -->
+      <section id="view-usage" class="view scroll" hidden>
+        <div class="page">
+          <div class="row"><label>Период <select id="usage-days" class="input inline">
+            <option value="1">сегодня</option><option value="7">7 дней</option>
+            <option value="30" selected>30 дней</option></select></label></div>
+          <div id="usage-today" class="card"></div>
+          <div class="card"><table class="table"><thead><tr><th>Роль</th><th>Модель</th>
+            <th class="num">Вызовы</th><th class="num">Токены вх/вых</th><th class="num">$</th></tr></thead>
+            <tbody id="usage-rows"></tbody></table></div>
+        </div>
+      </section>
+
+      <!-- Admin views are rendered by app.js into these containers -->
+      <section id="view-inbox" class="view scroll" hidden><div class="page" id="inbox"></div></section>
+      <section id="view-memory" class="view scroll" hidden><div class="page" id="memory"></div></section>
+      <section id="view-tasks" class="view scroll" hidden><div class="page" id="tasks"></div></section>
+      <section id="view-notifications" class="view scroll" hidden><div class="page" id="notifications"></div></section>
+      <section id="view-automations" class="view scroll" hidden><div class="page" id="automations"></div></section>
+      <section id="view-mcp" class="view scroll" hidden><div class="page" id="mcp"></div></section>
+      <section id="view-audit" class="view scroll" hidden><div class="page" id="audit"></div></section>
+      <section id="view-dashboard" class="view scroll" hidden><div class="page" id="dashboard"></div></section>
+      <section id="view-runs" class="view scroll" hidden><div class="page" id="runs"></div></section>
+      <section id="view-models" class="view scroll" hidden><div class="page" id="models"></div></section>
+      <section id="view-tools" class="view scroll" hidden><div class="page" id="tools"></div></section>
+      <section id="view-behavior" class="view scroll" hidden><div class="page" id="behavior"></div></section>
+      <section id="view-devices" class="view scroll" hidden><div class="page" id="devices"></div></section>
+      <section id="view-system" class="view scroll" hidden><div class="page" id="system"></div></section>
+    </main>
+
+    <!-- Run details drawer -->
+    <aside id="drawer" class="drawer" hidden>
+      <header class="drawer-head">
+        <h3>Ход выполнения</h3>
+        <button id="drawer-close" class="ghost icon" aria-label="Закрыть">✕</button>
+      </header>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

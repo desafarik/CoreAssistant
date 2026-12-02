@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "coreassistant",
+      "runtimeExecutable": "D:/CoreAssistant/server/.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "coreassistant.main_api:app", "--app-dir", "D:/CoreAssistant/server", "--host", "127.0.0.1", "--port", "8100"],
+      "port": 8100,
+      "url": "http://127.0.0.1:8100"
+    }
+  ]
+}
