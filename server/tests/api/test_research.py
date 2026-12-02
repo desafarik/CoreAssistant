@@ -130,6 +130,13 @@ def test_research_report_checks(rclient, llm):
 
     md = c.get(f"/api/v1/research/{rid}/download")
     assert md.status_code == 200 and md.text.startswith("# Какая столица")
+    docx = c.get(f"/api/v1/research/{rid}/download?format=docx")
+    assert docx.status_code == 200 and docx.content.startswith(b"PK")
+    assert "wordprocessingml" in docx.headers["content-type"]
+    assert ".docx" in docx.headers["content-disposition"]
+    from coreassistant.documents import docx_text
+    assert "Какая столица" in docx_text(docx.content)
+    assert c.get(f"/api/v1/research/{rid}/download?format=pdf").status_code == 422
     notes = c.get("/api/v1/notifications").json()["items"]
     assert any(n["kind"] == "research" and n["link"] == f"#research/{rid}" for n in notes)
     lst = c.get("/api/v1/research").json()
@@ -197,3 +204,18 @@ def test_upload_files(client, settings):
     assert client.post("/api/v1/files?name=empty.txt", content=b"").status_code == 422
     names = [i["name"] for i in client.get("/api/v1/files").json()["items"]]
     assert set(names) == {"data.csv", "data (2).csv"}
+
+    # downloads: any workspace file, never outside it or from hidden folders
+    root = settings.resolved_workspace()
+    (root / "documents").mkdir()
+    (root / "documents" / "Отчёт.docx").write_bytes(b"PK-doc")
+    (root / ".trash").mkdir()
+    (root / ".trash" / "old.txt").write_text("x")
+    r = client.get("/api/v1/files/download", params={"path": "documents/Отчёт.docx"})
+    assert r.status_code == 200 and r.content == b"PK-doc"
+    assert "wordprocessingml" in r.headers["content-type"]
+    assert client.get("/api/v1/files/download",
+                      params={"path": "uploads/data.csv"}).content == b"a,b\n1,2\n"
+    for bad, code in [("../secret.txt", 400), (".trash/old.txt", 404),
+                      ("documents/none.docx", 404), ("documents", 404)]:
+        assert client.get("/api/v1/files/download", params={"path": bad}).status_code == code

@@ -17,7 +17,7 @@ const TOOL_NAMES = {
   "calendar.update": "Календарь: изменить событие", "calendar.delete": "Календарь: удалить событие",
   "research.start": "Исследование",
   "mail.search": "Почта: поиск", "mail.read": "Почта: письмо", "mail.draft": "Почта: черновик",
-  "mail.send": "Почта: отправить письмо",
+  "mail.send": "Почта: отправить письмо", "mail.attachment": "Почта: вложение", "files.write_docx": "Документ Word",
   "monitors.create": "Создать слежение", "monitors.list": "Список слежений", "monitors.delete": "Удалить слежение",
 };
 const toolName = (id) => TOOL_NAMES[id] || (id?.startsWith("mcp.") ? `MCP · ${id.split(".").slice(1).join(" › ")}` : id);
@@ -74,6 +74,10 @@ function mdInline(text) {
   let h = esc(text).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   const link = (href, label) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   const links = [];
+  h = h.replace(/\[([^\]\n]+)\]\(#file:([^\s)"'<>]+)\)/g, (_, l, p) => {
+    links.push(`<a href="#" class="file-link" data-file="${p}" title="скачать">📄 ${l}</a>`);
+    return `\u0001${links.length - 1}\u0001`;
+  });
   h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, l, u) => { links.push(link(u, l)); return `\u0001${links.length - 1}\u0001`; });
   h = h.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, p, u) => { links.push(link(u, u)); return `${p}\u0001${links.length - 1}\u0001`; });
   h = h.replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, "<strong>$1</strong>")
@@ -1646,7 +1650,11 @@ async function openResearch(id) {
   $("topbar-actions").replaceChildren();
   topAction("← Все исследования", () => { S.researchId = null; loadResearch(); });
   const running = ["queued", "running"].includes(r.status);
-  if (r.status === "done") topAction("Скачать .md", () => downloadResearch(r));
+  if (r.status === "done") {
+    topAction("Word (.docx)", () => downloadResearch(r, "docx"));
+    topAction("PDF / печать", () => printResearch(r));
+    topAction(".md", () => downloadResearch(r, "md"));
+  }
   if (running) topAction("Остановить", async () => { await post(`/api/v1/research/${id}/cancel`); loadResearch(); });
   topAction("Удалить", async () => {
     if (!confirm("Удалить исследование вместе с источниками?")) return;
@@ -1720,18 +1728,52 @@ async function openResearch(id) {
   refreshResearchBadge();
 }
 
-async function downloadResearch(r) {
+async function downloadUrl(path, filename) {
   try {
-    const resp = await fetch(`/api/v1/research/${r.id}/download`, { headers: { Authorization: `Bearer ${S.token}` } });
-    if (!resp.ok) throw new Error(await resp.text());
+    const resp = await fetch(path, { headers: { Authorization: `Bearer ${S.token}` } });
+    if (!resp.ok) {
+      let d = await resp.text();
+      try { d = JSON.parse(d).detail ?? d; } catch { /* plain text */ }
+      throw new Error(d);
+    }
     const url = URL.createObjectURL(await resp.blob());
-    const a = el("a", { href: url, download: `${r.question.slice(0, 60).replace(/[\\/:*?"<>|]+/g, "_")}.md` });
+    const a = el("a", { href: url, download: filename.replace(/[\\/:*?"<>|]+/g, "_") });
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch (e) { toast(`Не скачано: ${e.message}`, true); }
 }
+
+function downloadResearch(r, fmt = "md") {
+  return downloadUrl(`/api/v1/research/${r.id}/download?format=${fmt}`, `${r.question.slice(0, 60)}.${fmt}`);
+}
+
+function downloadWorkspaceFile(path) {
+  return downloadUrl(`/api/v1/files/download?path=${encodeURIComponent(path)}`, path.split("/").pop());
+}
+
+// Browser print → "Save as PDF": only the report, on white paper, no extra libraries.
+function printResearch(r) {
+  const body = el("div", { class: "md" });
+  body.innerHTML = renderMarkdown(r.report);
+  const area = el("div", { class: "print-area" }, el("h1", {}, r.question),
+    el("div", { class: "print-meta" }, `CoreAssistant · ${fmtDT(r.finished_at || r.created_at)}`), body);
+  document.body.append(area);
+  document.body.classList.add("printing");
+  const done = () => { area.remove(); document.body.classList.remove("printing"); window.removeEventListener("afterprint", done); };
+  window.addEventListener("afterprint", done);
+  window.print();
+}
+
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a.file-link");
+  if (!a) return;
+  e.preventDefault();
+  let path = a.dataset.file;
+  try { path = decodeURIComponent(path); } catch { /* already plain */ }
+  downloadWorkspaceFile(path);
+});
 
 // ---------------------------------------------------------------- voice (chat composer)
 // Push-to-talk: record in the browser, recognise on the server (local model), send as text.

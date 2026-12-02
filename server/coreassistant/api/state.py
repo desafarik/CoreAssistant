@@ -189,6 +189,7 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                         enabled=settings.voice_enabled)
     telegram = TelegramBot(sessions, secrets)
     telegram.voice = voice
+    telegram.workspace = settings.resolved_workspace()
     notifier.channels.append(telegram)
     jobs = JobQueue(sessions)
     worker = Worker(sessions, jobs, tz=tz, tick_s=settings.worker_tick_s,

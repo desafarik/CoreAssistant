@@ -12,6 +12,7 @@ from coreassistant.api.deps import AuthDevice, State
 from coreassistant.api.rest.approvals import actor
 from coreassistant.api.rest.tasks import iso
 from coreassistant.db.models import ResearchClaim, ResearchReport, ResearchSource
+from coreassistant.documents import markdown_to_docx
 
 router = APIRouter(prefix="/api/v1", tags=["research"])
 
@@ -81,15 +82,21 @@ async def get_research(report_id: uuid.UUID, state: State, _: AuthDevice):
 
 
 @router.get("/research/{report_id}/download")
-async def download_research(report_id: uuid.UUID, state: State, _: AuthDevice):
+async def download_research(report_id: uuid.UUID, state: State, _: AuthDevice,
+                            fmt: Literal["md", "docx"] = Query("md", alias="format")):
     r = await _get(state, report_id)
     if r.status != "done":
         raise HTTPException(409, "отчёт ещё не готов")
     name = re.sub(r"[^\w\- ]+", "", r.question)[:60].strip() or "research"
-    body = f"# {r.question}\n\n{r.report}\n"
-    return Response(body, media_type="text/markdown; charset=utf-8", headers={
-        "Content-Disposition": "attachment; filename=research.md; "
-                               f"filename*=UTF-8''{_quote(name)}.md"})
+    if fmt == "docx":
+        body = markdown_to_docx(r.report, r.question)
+        media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        body = f"# {r.question}\n\n{r.report}\n"
+        media = "text/markdown; charset=utf-8"
+    return Response(body, media_type=media, headers={
+        "Content-Disposition": f"attachment; filename=research.{fmt}; "
+                               f"filename*=UTF-8''{_quote(name)}.{fmt}"})
 
 
 def _quote(s: str) -> str:

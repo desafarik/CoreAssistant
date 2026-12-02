@@ -18,6 +18,7 @@ from coreassistant.integrations.google import GoogleAccount
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
 MAX_BODY = 8000
+MAX_ATTACHMENT = 25 * 1024 * 1024
 # email.utils.getaddresses (strict since 3.12.x) returns nothing for headers with
 # non-ASCII display names ("Иван <ivan@x.ru>"), so addresses are extracted directly.
 _ADDR = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
@@ -80,6 +81,23 @@ def attachments(payload: dict) -> list[str]:
     return out
 
 
+def attachment_parts(payload: dict) -> list[dict]:
+    """Attached files: filename, mime, size and where the bytes are (id or inline data)."""
+    out: list[dict] = []
+
+    def walk(part: dict) -> None:
+        body = part.get("body") or {}
+        if part.get("filename"):
+            out.append({"filename": part["filename"], "mime": part.get("mimeType", ""),
+                        "size": body.get("size", 0), "attachment_id": body.get("attachmentId"),
+                        "data": body.get("data")})
+        for p in part.get("parts") or []:
+            walk(p)
+
+    walk(payload)
+    return out
+
+
 def headers(msg: dict) -> dict[str, str]:
     return {h["name"].lower(): h["value"] for h in (msg.get("payload") or {}).get("headers", [])}
 
@@ -110,6 +128,25 @@ class Gmail:
     async def get(self, message_id: str) -> dict:
         return await self._api("GET", f"/messages/{quote(message_id, safe='')}",
                                params={"format": "full"})
+
+    async def attachment(self, message_id: str, filename: str) -> tuple[dict, bytes]:
+        """(part info, bytes) of one attachment, found by its file name."""
+        msg = await self.get(message_id)
+        parts = attachment_parts(msg.get("payload") or {})
+        want = filename.strip().lower()
+        part = (next((p for p in parts if p["filename"].lower() == want), None)
+                or next((p for p in parts if want and want in p["filename"].lower()), None))
+        if part is None:
+            names = ", ".join(p["filename"] for p in parts) or "вложений нет"
+            raise ValueError(f"вложение «{filename}» не найдено (в письме: {names})")
+        if part["size"] > MAX_ATTACHMENT:
+            raise ValueError(f"вложение больше {MAX_ATTACHMENT // 1048576} МБ")
+        data = part["data"]
+        if not data and part["attachment_id"]:
+            body = await self._api("GET", f"/messages/{quote(message_id, safe='')}/attachments/"
+                                          f"{quote(part['attachment_id'], safe='')}")
+            data = body.get("data", "")
+        return part, base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)) if data else b""
 
     def when(self, msg: dict) -> str:
         try:

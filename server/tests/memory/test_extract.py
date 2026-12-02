@@ -152,6 +152,9 @@ async def test_progress_marker_and_errors(sessions, gw, ex):
     calls = gw.structured_calls
     await ex.extract_chat(cid)  # nothing new
     assert gw.structured_calls == calls
+    # a chat deleted before its delayed extraction: done, not an error to retry
+    rep = await ex.extract_chat(uuid.uuid4())
+    assert rep.error is None and rep.dropped == ["chat deleted"]
 
 
 def test_quote_matching():

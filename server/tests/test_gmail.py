@@ -58,6 +58,7 @@ class FakeGmail(FakeGoogle):
         }
         self.drafts: dict[str, dict] = {}
         self.sent: list[dict] = []
+        self.attachments: dict[str, bytes] = {}
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         if req.url.host != "gmail.googleapis.com":
@@ -70,6 +71,11 @@ class FakeGmail(FakeGoogle):
                    or "UNREAD" in self.mail[m]["labelIds"]]
             return httpx.Response(200, json={"messages": [{"id": i} for i in ids],
                                              "resultSizeEstimate": len(ids)})
+        if req.method == "GET" and "/attachments/" in path:
+            data = self.attachments.get(path.rsplit("/", 1)[1])
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(data).decode()
+                                             .rstrip("="), "size": len(data)}) if data else \
+                httpx.Response(404, json={"error": {"message": "Not Found"}})
         if req.method == "GET" and path.startswith("/messages/"):
             m = self.mail.get(path.rsplit("/", 1)[1])
             return httpx.Response(200, json=m) if m else httpx.Response(

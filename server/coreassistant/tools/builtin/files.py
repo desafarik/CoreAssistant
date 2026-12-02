@@ -8,24 +8,23 @@ for approvals and the trash folder (stage 2).
 
 import os
 import re
-import xml.etree.ElementTree as ET
-import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
+from coreassistant.documents import (
+    TEXT_EXTENSIONS,
+    UnsupportedDocument,
+    docx_text,
+    file_link,
+    markdown_to_docx,
+    pdf_text,
+)
 from coreassistant.tools.spec import FunctionTool, Risk, ToolContext, ToolResult, ToolSpec
 
 MAX_FILE_BYTES = 100 * 1024
 MAX_LIST_ITEMS = 500
 MAX_SEARCH_RESULTS = 200
 
-TEXT_EXTENSIONS = {
-    ".md", ".txt", ".text", ".html", ".htm", ".css", ".js", ".mjs", ".cjs",
-    ".json", ".jsonc", ".csv", ".tsv", ".xml", ".yaml", ".yml", ".toml",
-    ".ini", ".cfg", ".py", ".sh", ".bat", ".ps1", ".sql", ".svg", ".ts",
-    ".jsx", ".tsx", ".vue", ".svelte", ".java", ".kt", ".kts", ".c", ".h",
-    ".cpp", ".hpp", ".go", ".rs", ".rb", ".php", ".swift", ".scss", ".less",
-}
 
 
 class PathEscape(ValueError):
@@ -71,39 +70,18 @@ def _size_hint(num_bytes: int) -> str:
 
 def read_pdf_text(path: str, max_chars: int = 100_000) -> str:
     try:
-        from pypdf import PdfReader
-    except ImportError as e:
-        return f"Ошибка: модуль pypdf недоступен: {e}"
-    try:
-        pages: list[str] = []
-        for page in PdfReader(path).pages:
-            try:
-                pages.append(page.extract_text() or "")
-            except Exception:
-                continue
-            if sum(len(p) for p in pages) >= max_chars:
-                break
-        text = "\n".join(pages)
-        return text[:max_chars] + "\n…(обрезано)" if len(text) > max_chars else text
-    except Exception as e:
-        return f"Ошибка чтения PDF: {e}"
+        text = pdf_text(path, max_chars)
+    except UnsupportedDocument as e:
+        return f"Ошибка: {e}"
+    return text if text.strip() else ("(в PDF нет текстового слоя — похоже на скан; "
+                                      "распознавание сканов пока не поддерживается)")
 
 
 def read_docx_text(path: str, max_chars: int = 100_000) -> str:
     try:
-        with zipfile.ZipFile(path) as zf:
-            xml_data = zf.read("word/document.xml")
-    except KeyError:
-        return "Ошибка: файл не похож на .docx (нет word/document.xml)"
-    except Exception as e:
-        return f"Ошибка чтения DOCX: {e}"
-    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    try:
-        root = ET.fromstring(xml_data)
-    except ET.ParseError as e:
-        return f"Ошибка разбора DOCX: {e}"
-    text = "\n".join("".join(t.text or "" for t in p.iter(w + "t")) for p in root.iter(w + "p"))
-    return text[:max_chars] + "\n…(обрезано)" if len(text) > max_chars else text
+        return docx_text(path, max_chars)
+    except UnsupportedDocument as e:
+        return f"Ошибка: {e}"
 
 
 def _err(msg: str) -> ToolResult:
@@ -202,6 +180,28 @@ def append_file(args: dict, ctx: ToolContext) -> str | ToolResult:
     with open(target, "a", encoding="utf-8") as f:
         f.write(content)
     return f"Дописан файл: {path} (+{len(content)} симв.)"
+
+
+MAX_DOCX_SOURCE = 400 * 1024
+
+
+def write_docx(args: dict, ctx: ToolContext) -> str | ToolResult:
+    path, content = args["path"], args["content"]
+    if not path.lower().endswith(".docx"):
+        path += ".docx"
+    target = resolve_safe(ctx.workspace, path)
+    if len(content.encode("utf-8", errors="replace")) > MAX_DOCX_SOURCE:
+        return _err(f"Ошибка: текст больше {MAX_DOCX_SOURCE // 1024} КБ")
+    if os.path.isdir(target):
+        return _err(f"Ошибка: '{path}' — это папка")
+    existed = os.path.exists(target)
+    data = markdown_to_docx(content, (args.get("title") or "").strip())
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "wb") as f:
+        f.write(data)
+    return (f"{'Перезаписан' if existed else 'Создан'} документ Word: {path} "
+            f"({_size_hint(len(data))}). Дай пользователю ссылку для скачивания ровно в таком "
+            f"виде: {file_link(path.replace(chr(92), '/'))}")
 
 
 def create_directory(args: dict, ctx: ToolContext) -> str:
@@ -340,6 +340,15 @@ SPECS: list[tuple[ToolSpec, object]] = [
               input_schema={"type": "object", "required": ["path", "content"], "properties": {
                   "path": _PATH, "content": {"type": "string"}}}),
      write_file),
+    (ToolSpec(id="files.write_docx", title="Создать документ Word", risk=Risk.REVERSIBLE,
+              description="Сохранить документ Word (.docx) в рабочую папку из текста в "
+                          "Markdown: заголовки #, списки, **жирный**, *курсив*, ссылки, "
+                          "таблицы | a | b |. title — заголовок документа. Для отчётов, писем, "
+                          "сравнений, которые пользователь хочет получить файлом.",
+              input_schema={"type": "object", "required": ["path", "content"], "properties": {
+                  "path": _PATH, "title": {"type": "string", "maxLength": 300},
+                  "content": {"type": "string"}}}),
+     write_docx),
     (ToolSpec(id="files.append", title="Дописать в файл", risk=Risk.REVERSIBLE,
               description="Дописать текст в конец существующего файла.",
               input_schema={"type": "object", "required": ["path", "content"], "properties": {

@@ -376,3 +376,20 @@ details.card > summary { cursor: pointer; font-weight: 600; }
 }
 .steps { margin: 4px 0 10px; padding-left: 20px; } .steps li { margin: 3px 0; }
 .warn-text { color: var(--warn, #b26a00); }
+
+/* ---------- print (research → PDF) ---------- */
+.print-area { display: none; }
+@media print {
+  body.printing { overflow: visible !important; height: auto !important; background: #fff !important; }
+  body.printing > *:not(.print-area) { display: none !important; }
+  body.printing .print-area { display: block; color: #111; font: 11pt/1.5 Calibri, "Segoe UI", Arial, sans-serif; }
+  .print-area h1 { font-size: 18pt; margin: 0 0 4pt; }
+  .print-area .print-meta { color: #666; font-size: 9pt; margin-bottom: 14pt; }
+  .print-area a { color: #0645ad; text-decoration: none; }
+  .print-area table { border-collapse: collapse; }
+  .print-area th, .print-area td { border: 1px solid #aaa; padding: 3pt 6pt; }
+  .print-area pre, .print-area code { background: #f3f3f3; color: #111; }
+  .print-area h2, .print-area h3 { break-after: avoid; }
+  .print-area tr, .print-area li { break-inside: avoid; }
+}
+a.file-link { text-decoration: none; border-bottom: 1px dashed currentColor; }

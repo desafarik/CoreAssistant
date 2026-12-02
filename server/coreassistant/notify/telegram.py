@@ -1,4 +1,6 @@
-"""Telegram bot: notifications, approvals with buttons, quick chat, voice messages, /stop.
+"""Telegram bot: notifications, approvals with buttons, quick chat, voice messages,
+documents both ways (files sent to the bot land in uploads/, files the assistant made
+are sent back as documents), /stop.
 
 Long polling (getUpdates) — the server never needs a public address. Only the linked
 chat is served: linking is done with a one-time code shown in the panel
@@ -16,6 +18,7 @@ import httpx
 from sqlalchemy import select
 
 from coreassistant.db.models import AppSetting, Chat, Message
+from coreassistant.documents import FILE_LINK, linked_files, save_unique
 
 log = logging.getLogger(__name__)
 TOKEN_SECRET = "telegram_bot_token"
@@ -23,6 +26,8 @@ SETTINGS_KEY = "telegram"
 API = "https://api.telegram.org"
 MAX_TEXT = 4000
 MAX_VOICE_BYTES = 20 * 1024 * 1024  # Bot API getFile limit
+MAX_SEND_BYTES = 50 * 1024 * 1024  # Bot API sendDocument limit
+UPLOADS = "uploads"
 
 
 class TelegramBot:
@@ -44,6 +49,7 @@ class TelegramBot:
         self.audit = None
         self.on_stop = None  # async callable: engage kill switch
         self.voice = None  # VoiceEngine: speech in, spoken replies out
+        self.workspace = None  # Path: received documents are saved under uploads/
         self._task: asyncio.Task | None = None
         self._offset = 0
 
@@ -201,6 +207,9 @@ class TelegramBot:
         audio = msg.get("voice") or msg.get("audio")
         if chat_id and audio and not text and chat_id == self.link.get("chat_id"):
             return await self._voice(audio)
+        if chat_id and chat_id == self.link.get("chat_id") and (
+                msg.get("document") or msg.get("photo")):
+            return await self._document(msg)
         if not chat_id or not text:
             return
         if text.startswith("/start"):
@@ -277,6 +286,43 @@ class TelegramBot:
         await self.send_text(f"🎤 {heard}")
         await self._chat(heard, spoken=True)
 
+    async def _document(self, msg: dict) -> None:
+        caption = (msg.get("caption") or "").strip()
+        if msg.get("photo") and not msg.get("document"):
+            return await self.send_text("🖼 Картинки я пока не разбираю. PDF, DOCX, TXT или CSV — "
+                                        "пришлите файлом (документом).")
+        doc = msg["document"]
+        if self.workspace is None:
+            return await self.send_text("Приём файлов не настроен на сервере.")
+        if (doc.get("file_size") or 0) > MAX_VOICE_BYTES:
+            return await self.send_text("📎 Файл больше 20 МБ — Telegram не отдаёт ботам такие "
+                                        "файлы. Загрузите его в панели (скрепка в чате).")
+        try:
+            data = await self.download(doc["file_id"])
+            name = doc.get("file_name") or f"telegram-{doc.get('file_unique_id', 'file')}"
+            rel = await asyncio.to_thread(save_unique, self.workspace, UPLOADS, name, data)
+        except Exception as e:  # noqa: BLE001 — network, disk
+            return await self.send_text(f"📎 Не удалось получить файл: {str(e)[:300]}")
+        if self.audit:
+            await self.audit.write("telegram", "file_upload", target=rel,
+                                   details={"size": len(data)})
+        await self.send_text(f"📎 Получил: {rel}")
+        await self._chat(f"{caption or 'Посмотри этот файл и коротко расскажи, что в нём.'}"
+                         f"\nФайл: {rel}")
+
+    async def _send_files(self, reply: str) -> None:
+        """Documents the assistant linked as [name](#file:path) go out as Telegram files."""
+        if self.workspace is None:
+            return
+        files = await asyncio.to_thread(linked_files, self.workspace, reply, MAX_SEND_BYTES)
+        for target in files:
+            try:
+                data = await asyncio.to_thread(target.read_bytes)
+                await self.upload("sendDocument", "document", target.name, data,
+                                  "application/octet-stream", chat_id=self.link["chat_id"])
+            except Exception:  # noqa: BLE001 — the text reply is already there
+                log.exception("telegram document send failed")
+
     async def _chat(self, text: str, spoken: bool = False) -> None:
         chat_id = await self._panel_chat()
         with contextlib.suppress(Exception):
@@ -292,7 +338,10 @@ class TelegramBot:
         async with self.sessions() as s:
             reply = await s.scalar(select(Message.content).where(
                 Message.run_id == acc.run_id, Message.role == "assistant"))
-        await self.send_text(reply or "(ответа нет — см. панель)")
+        shown = FILE_LINK.sub(lambda m: f"📄 {m.group(1)}", reply or "")
+        await self.send_text(shown or "(ответа нет — см. панель)")
+        if reply and "#file:" in reply:
+            await self._send_files(reply)
         if spoken and reply and self.voice:
             try:
                 with contextlib.suppress(Exception):

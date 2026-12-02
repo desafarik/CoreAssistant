@@ -20,6 +20,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from coreassistant.documents import pdf_text
 from coreassistant.tools.spec import FunctionTool, Risk, ToolContext, ToolResult, ToolSpec
 
 _USER_AGENT = (
@@ -31,6 +32,7 @@ _MAX_QUERY = 300
 _MAX_PAGE_CHARS = 15_000
 _MAX_REDIRECTS = 5
 _MAX_DOWNLOAD = 3 * 1024 * 1024
+_MAX_PDF_DOWNLOAD = 15 * 1024 * 1024
 
 # Injected in tests.
 transport: httpx.AsyncBaseTransport | None = None
@@ -333,20 +335,32 @@ async def fetch_raw(url: str, *, check_address: bool = True) -> tuple[str, str, 
             if check_address:
                 await assert_public_url(current)
             async with c.stream("GET", current, headers={
-                    "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+                    "Accept": ("text/html,application/xhtml+xml,text/plain;q=0.9,"
+                               "application/pdf;q=0.8,*/*;q=0.5"),
                     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"}) as resp:
                 if resp.is_redirect and resp.headers.get("location"):
                     current = urljoin(current, resp.headers["location"])
                     continue
                 resp.raise_for_status()
-                ctype = resp.headers.get("content-type", "")
-                if not any(t in ctype for t in ("text/", "html", "xml", "json", "javascript")):
+                ctype = resp.headers.get("content-type", "").lower()
+                is_pdf = "pdf" in ctype or (urlsplit(current).path.lower().endswith(".pdf")
+                                            and "octet-stream" in ctype)
+                if not is_pdf and not any(t in ctype for t in (
+                        "text/", "html", "xml", "json", "javascript")):
                     raise ValueError(f"Неподдерживаемый тип содержимого: {ctype or 'unknown'}")
+                limit = _MAX_PDF_DOWNLOAD if is_pdf else _MAX_DOWNLOAD
                 body = b""
                 async for chunk in resp.aiter_bytes():
                     body += chunk
-                    if len(body) > _MAX_DOWNLOAD:
+                    if len(body) > limit:
+                        if is_pdf:  # a cut PDF can't be parsed: refuse instead
+                            raise ValueError(f"PDF больше {limit // 1048576} МБ")
                         break
+                if is_pdf:
+                    text = await asyncio.to_thread(pdf_text, body)
+                    if not text.strip():
+                        raise ValueError("в PDF нет текстового слоя (скан)")
+                    return current, text, "text/plain; source=pdf"
                 text = body.decode(resp.encoding or "utf-8", errors="replace")
                 return current, text, ctype
         raise ValueError("Слишком много перенаправлений")

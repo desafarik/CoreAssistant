@@ -133,8 +133,8 @@ class MemoryExtractor:
         rep = Report(str(chat_id))
         async with self.sessions() as s:
             chat = await s.get(Chat, chat_id)
-            if chat is None:
-                rep.error = "chat not found"
+            if chat is None:  # deleted before its delayed extraction ran: nothing to do
+                rep.dropped.append("chat deleted")
                 return rep
             if chat.kind == "automation":  # background output is not the user's words
                 return rep
