@@ -15,6 +15,7 @@ from coreassistant.agent.accounting import DbUsageRecorder, SpendGuard
 from coreassistant.agent.approvals import ApprovalBroker
 from coreassistant.agent.context import ContextBuilder
 from coreassistant.agent.manager import RunManager
+from coreassistant.agent.research.engine import ResearchEngine
 from coreassistant.agent.runtime import AgentRuntime, RunBudget
 from coreassistant.agent.store import RunStore
 from coreassistant.agent.summary import ChatSummarizer
@@ -35,7 +36,13 @@ from coreassistant.scheduler.jobs import JobQueue
 from coreassistant.scheduler.worker import Worker
 from coreassistant.tasks.automations import AutomationService, DigestService
 from coreassistant.tasks.service import TaskService
-from coreassistant.tools.builtin import memory_tools, register_all, task_tools
+from coreassistant.tools.builtin import (
+    memory_tools,
+    register_all,
+    research_tools,
+    task_tools,
+    web,
+)
 from coreassistant.tools.hub import ToolHub
 from coreassistant.tools.policy import Policy
 from coreassistant.tools.providers.mcp import MCPManager
@@ -73,6 +80,7 @@ class AppState:
     digest: DigestService
     jobs: JobQueue
     worker: Worker
+    research: ResearchEngine
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -107,7 +115,12 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     hub = ToolHub()
     register_all(hub, sandbox_image=settings.sandbox_image)
     mem_store = MemoryStore(sessions, gateway)
-    for tool in memory_tools.tools(mem_store) + task_tools.tools(tasks, automations):
+    web.searxng_url = settings.searxng_url or None
+    research = ResearchEngine(sessions, gateway, search=web.search_many, fetch=web.fetch_text,
+                              readable=web.readable)
+    research.memory, research.notifier = mem_store, notifier
+    for tool in (memory_tools.tools(mem_store) + task_tools.tools(tasks, automations)
+                 + research_tools.tools(research)):
         hub.register(tool)
     extractor = MemoryExtractor(sessions, mem_store, gateway, tasks=tasks, notifier=notifier,
                                 tz=tz)
@@ -147,7 +160,7 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                     paused_kinds=lambda: {"automation"} if runtime.kill_switch else set())
     state = AppState(settings, engine, sessions, bus, store, spend, gateway, hub, manager,
                      secrets, config, audit, approvals, mcp, memory, notifier, telegram, tasks,
-                     automations, digest, jobs, worker)
+                     automations, digest, jobs, worker, research)
     state._tz_ref = tz_ref
     await config.load()
     await config.apply(state)
@@ -162,6 +175,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     worker.register("digest", digest.send)
     summarizer.jobs, summarizer.worker = jobs, worker
     worker.register("chat.summarize", summarizer.handle_job)
+    research.jobs, research.worker = jobs, worker
+    worker.register("research", research.handle_job)
     await _ensure_system_schedules(state)
     await worker.start()
 

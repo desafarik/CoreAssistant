@@ -45,6 +45,7 @@ DEFAULT_GRANTS: dict[str, list[Grant]] = {
         Grant("memory.*", Risk.REVERSIBLE),
         Grant("tasks.*", Risk.DRAFT),
         Grant("automations.*", Risk.REVERSIBLE),
+        Grant("research.*", Risk.READ),
     ],
     # Background automations: read, drafts, own tasks; anything riskier asks the user.
     "automation:*": [

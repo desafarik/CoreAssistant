@@ -30,6 +30,7 @@
       <button class="nav-item" data-view="chat"><span class="ico">💬</span>Чаты</button>
       <button class="nav-item" data-view="inbox"><span class="ico">📥</span>Входящие<span id="inbox-badge" class="badge-count" hidden></span></button>
       <button class="nav-item" data-view="tasks"><span class="ico">✅</span>Задачи<span id="tasks-badge" class="badge-count" hidden></span></button>
+      <button class="nav-item" data-view="research"><span class="ico">🔎</span>Исследования<span id="research-badge" class="badge-count" hidden></span></button>
       <button class="nav-item" data-view="notifications"><span class="ico">🔔</span>Уведомления<span id="notif-badge" class="badge-count" hidden></span></button>
       <button class="nav-item" data-view="memory"><span class="ico">💭</span>Память<span id="memory-badge" class="badge-count" hidden></span></button>
       <button class="nav-item" data-view="usage"><span class="ico">💳</span>Мои расходы</button>
@@ -73,6 +74,8 @@
             <div class="empty">Выберите чат или создайте новый.</div>
           </div>
           <form id="composer" class="composer">
+            <button id="attach" type="button" class="ghost icon" title="Загрузить файл для анализа (в папку uploads/)">📎</button>
+            <input id="attach-file" type="file" multiple hidden>
             <textarea id="input" rows="1" placeholder="Сообщение…" title="Enter — отправить, Shift+Enter — перенос строки"></textarea>
             <button id="cancel" type="button" class="ghost" hidden>Остановить</button>
             <button id="send" type="submit" class="primary">Отправить</button>
@@ -97,6 +100,7 @@
       <section id="view-inbox" class="view scroll" hidden><div class="page" id="inbox"></div></section>
       <section id="view-memory" class="view scroll" hidden><div class="page" id="memory"></div></section>
       <section id="view-tasks" class="view scroll" hidden><div class="page" id="tasks"></div></section>
+      <section id="view-research" class="view scroll" hidden><div class="page" id="research"></div></section>
       <section id="view-notifications" class="view scroll" hidden><div class="page" id="notifications"></div></section>
       <section id="view-automations" class="view scroll" hidden><div class="page" id="automations"></div></section>
       <section id="view-mcp" class="view scroll" hidden><div class="page" id="mcp"></div></section>

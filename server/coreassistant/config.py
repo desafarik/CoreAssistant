@@ -79,6 +79,8 @@ class Settings(BaseSettings):
 
     # Context
     history_messages: int = 40
+    # Own SearXNG (deploy/docker-compose.yml, profile "search"); empty = keyless scrapers
+    searxng_url: str = ""
     timezone: str = "Europe/Moscow"
 
     def resolved_workspace(self) -> Path:

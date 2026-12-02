@@ -32,6 +32,15 @@ class RoleSettings(BaseModel):
     max_tokens: int = Field(4000, ge=64, le=200_000)
     ttft_s: float = Field(30, ge=1, le=300)
     total_s: float = Field(600, ge=10, le=3600)
+    # OpenRouter "reasoning.effort" for thinking models; "" = the model's default.
+    # "low" keeps a thinking model from spending the whole max_tokens before answering.
+    reasoning_effort: Literal["", "low", "medium", "high"] = ""
+
+    def params(self) -> dict:
+        p = {"temperature": self.temperature, "max_tokens": self.max_tokens}
+        if self.reasoning_effort:
+            p["reasoning"] = {"effort": self.reasoning_effort}
+        return p
 
     @field_validator("models")
     @classmethod
@@ -98,7 +107,8 @@ def defaults_from(settings: Settings) -> RuntimeConfig:
         roles[name] = RoleSettings(
             models=raw["models"], temperature=params.get("temperature", 0.3),
             max_tokens=params.get("max_tokens", 4000), ttft_s=t.get("ttft_s", 30),
-            total_s=t.get("total_s", 600))
+            total_s=t.get("total_s", 600),
+            reasoning_effort=(params.get("reasoning") or {}).get("effort", ""))
     return RuntimeConfig(
         llm_roles=roles,
         data_collection=settings.openrouter_provider_prefs.get("data_collection", "deny"),
@@ -172,7 +182,7 @@ class ConfigService:
         gw = state.gateway
         gw.roles = {
             name: RoleConfig(models=r.models, provider="openrouter",
-                             params={"temperature": r.temperature, "max_tokens": r.max_tokens},
+                             params=r.params(),
                              timeouts=Timeouts(ttft_s=r.ttft_s, total_s=r.total_s))
             for name, r in c.llm_roles.items()
         }

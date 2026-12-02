@@ -13,9 +13,11 @@ from coreassistant.api.rest import (
     admin,
     approvals,
     chats,
+    files,
     health,
     mcp_admin,
     memory,
+    research,
     runs,
     tasks,
     ui,
@@ -47,6 +49,8 @@ def create_app(settings: Settings | None = None, *, gateway: Gateway | None = No
     app.include_router(mcp_admin.router)
     app.include_router(memory.router)
     app.include_router(tasks.router)
+    app.include_router(research.router)
+    app.include_router(files.router)
     app.include_router(session.router)
     app.include_router(ui.router)
     return app

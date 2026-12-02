@@ -450,3 +450,55 @@ class LLMCall(Base):
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  index=True)
+
+
+class ResearchReport(Base):
+    """One research question and its verified report (docs/ARCHITECTURE.md D.10)."""
+
+    __tablename__ = "research_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    question: Mapped[str] = mapped_column(Text)
+    depth: Mapped[str] = mapped_column(String(20))  # quick | standard | deep
+    status: Mapped[str] = mapped_column(String(20), index=True)  # queued|running|done|failed
+    stage: Mapped[str] = mapped_column(String(30), default="")
+    progress: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    plan: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    report: Mapped[str] = mapped_column(Text, default="")
+    stats: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    chat_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # started from this chat
+    origin: Mapped[str] = mapped_column(String(20), default="panel")  # panel | chat
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ResearchSource(Base):
+    __tablename__ = "research_sources"
+    __table_args__ = (Index("ix_research_sources_report_n", "report_id", "n"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("research_reports.id", ondelete="CASCADE"))
+    n: Mapped[int] = mapped_column(Integer)  # citation number [n]
+    url: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text, default="")
+    snippet: Mapped[str] = mapped_column(Text, default="")
+    query: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20))  # found | read | failed | skipped
+    text: Mapped[str] = mapped_column(Text, default="")  # extracted page text (for checks)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class ResearchClaim(Base):
+    __tablename__ = "research_claims"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("research_reports.id", ondelete="CASCADE"), index=True)
+    source_n: Mapped[int] = mapped_column(Integer)
+    claim: Mapped[str] = mapped_column(Text)
+    quote: Mapped[str] = mapped_column(Text, default="")
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)  # quote found in source
+    score: Mapped[float] = mapped_column(Float, default=0.0)

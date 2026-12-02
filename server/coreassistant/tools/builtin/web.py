@@ -34,6 +34,8 @@ _MAX_DOWNLOAD = 3 * 1024 * 1024
 
 # Injected in tests.
 transport: httpx.AsyncBaseTransport | None = None
+# Own SearXNG instance (CA_SEARXNG_URL), e.g. http://127.0.0.1:8888 — set at start-up.
+searxng_url: str | None = None
 
 
 def _clean(text: str) -> str:
@@ -171,7 +173,38 @@ async def search_google_news(query: str, limit: int) -> list[dict]:
     return out
 
 
-_ENGINES = {"duckduckgo": search_duckduckgo, "bing": search_bing, "news": search_google_news}
+async def search_searxng(query: str, limit: int) -> list[dict]:
+    if not searxng_url:
+        return []
+    try:
+        async with _client() as c:
+            resp = await c.get(f"{searxng_url.rstrip('/')}/search",
+                               params={"q": query, "format": "json"})
+            resp.raise_for_status()
+            data = resp.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    out = []
+    for r in data.get("results", [])[: limit * 2]:
+        url, title = r.get("url") or "", _clean(r.get("title") or "")
+        if url.startswith(("http://", "https://")) and title:
+            out.append({"title": title, "url": url, "engine": "searxng",
+                        "description": _clean(r.get("content") or "")})
+            if len(out) >= limit:
+                break
+    return out
+
+
+_ENGINES = {"searxng": search_searxng, "duckduckgo": search_duckduckgo, "bing": search_bing,
+            "news": search_google_news}
+# Links that can't be read as articles without a browser (redirectors, consent walls)
+UNREADABLE_HOSTS = ("news.google.com", "consent.google.com", "accounts.google.com",
+                    "consent.yahoo.com")
+
+
+def readable(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return not any(host == h or host.endswith("." + h) for h in UNREADABLE_HOSTS)
 
 
 async def _engine(name: str, q: str, limit: int) -> list[dict]:
@@ -199,12 +232,33 @@ async def search_web(query: str, limit: int = 8, engine: str = "auto") -> list[d
     if q is None:
         return []
     limit = max(1, min(int(limit or 8), 20))
-    order = list(_ENGINES) if engine == "auto" else [engine] if engine in _ENGINES else []
+    if engine == "auto":
+        order = [e for e in _ENGINES if e != "searxng" or searxng_url]
+    else:
+        order = [engine] if engine in _ENGINES else []
     for name in order:
         results = _relevant(await _engine(name, q, limit), q)
         if results:
             return results
     return []
+
+
+async def search_many(query: str, limit: int = 8) -> list[dict]:
+    """Research: all page engines at once, merged and de-duplicated (news links are
+    redirectors that can't be read, so they are left out)."""
+    q = normalize_query(query)
+    if q is None:
+        return []
+    names = [e for e in _ENGINES if e != "news" and (e != "searxng" or searxng_url)]
+    lists = await asyncio.gather(*(_engine(n, q, limit) for n in names))
+    lists = [[r for r in _relevant(rows, q) if readable(r["url"])] for rows in lists]
+    seen, out = set(), []
+    for i in range(max((len(x) for x in lists), default=0)):
+        for rows in lists:
+            if i < len(rows) and rows[i]["url"] not in seen:
+                seen.add(rows[i]["url"])
+                out.append(rows[i])
+    return out[: limit * 2]
 
 
 def format_results(query: str, results: list[dict]) -> str:
@@ -310,12 +364,13 @@ async def _fetch_tool(args: dict, ctx: ToolContext) -> ToolResult:
 SEARCH_SPEC = ToolSpec(
     id="web.search", title="Поиск в интернете", risk=Risk.READ, result_trust="untrusted",
     timeout_s=40,
-    description="Поиск в интернете (DuckDuckGo/Bing/Google News, без ключей). Возвращает "
+    description="Поиск в интернете (SearXNG/DuckDuckGo/Bing/Google News, без ключей). Возвращает "
                 "заголовки, URL и описания. Чтобы прочитать страницу — web__fetch.",
     input_schema={"type": "object", "required": ["query"], "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": _MAX_QUERY},
         "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-        "engine": {"type": "string", "enum": ["auto", "duckduckgo", "bing", "news"]}}},
+        "engine": {"type": "string", "enum": ["auto", "searxng", "duckduckgo", "bing",
+                                              "news"]}}},
 )
 FETCH_SPEC = ToolSpec(
     id="web.fetch", title="Прочитать страницу", risk=Risk.READ, result_trust="untrusted",

@@ -145,7 +145,9 @@ async function login(token) {
   $("app").hidden = false;
   connectWs();
   await loadChats();
-  const fromHash = location.hash.slice(1);
+  let fromHash = location.hash.slice(1);
+  const rm = fromHash.match(/^research\/(.+)$/);
+  if (rm) { S.researchId = rm[1]; fromHash = "research"; }
   const view = VIEWS[fromHash] && (!VIEWS[fromHash].admin || S.me.role === "admin") ? fromHash : "chat";
   setView(view);
   if (view === "chat" && S.chats.length) openChat(S.chats[0].id);
@@ -196,6 +198,7 @@ const VIEWS = {
   memory: { title: "Память", load: () => loadMemory() },
   tasks: { title: "Задачи", load: () => loadTasks() },
   notifications: { title: "Уведомления", load: () => loadNotifications() },
+  research: { title: "Исследования", load: () => loadResearch() },
   automations: { title: "Автоматизации", admin: true, load: () => loadAutomations() },
   usage: { title: "Мои расходы", load: () => loadUsage() },
   mcp: { title: "Расширения (MCP)", admin: true, load: () => loadMcp() },
@@ -704,7 +707,11 @@ function roleCard(name) {
       field("Температура", numIn("temperature", "0.05", 0, 2), "0 — строго, 1+ — творчески"),
       field("Макс. токенов ответа", numIn("max_tokens", "100", 64, 200000)),
       field("Таймаут первого токена, с", numIn("ttft_s", "1", 1, 300), "после него — запасная модель"),
-      field("Общий таймаут, с", numIn("total_s", "10", 10, 3600))),
+      field("Общий таймаут, с", numIn("total_s", "10", 10, 3600)),
+      field("Рассуждения (для «думающих» моделей)", el("select", { onchange: (e) => { r.reasoning_effort = e.target.value; } },
+        [["", "как у модели"], ["low", "мало"], ["medium", "средне"], ["high", "много"]]
+          .map(([v, l]) => el("option", { value: v, selected: (r.reasoning_effort || "") === v }, l))),
+        "«мало» — модель не тратит весь лимит токенов на размышления")),
     out);
 }
 
@@ -1466,6 +1473,199 @@ async function loadTasks() {
       rows.length ? el("div", { class: "task-list" }, rows) : el("div", { class: "muted" }, filter === "open" ? "Открытых задач нет." : "Пусто.")));
 }
 
+// ---------------------------------------------------------------- research (client)
+const RESEARCH_STATUS = { queued: ["в очереди", "info"], running: ["идёт", "info"], done: ["готово", "ok"],
+  failed: ["ошибка", "err"], cancelled: ["остановлено", ""] };
+const DEPTH_RU = { quick: "быстро", standard: "стандартно", deep: "глубоко" };
+const DEPTH_HINT = { quick: "~6 страниц, 2–3 мин", standard: "~12 страниц, 4–7 мин", deep: "~24 страницы, до 15 мин" };
+const SOURCE_STATUS = { read: ["прочитан", "ok"], failed: ["не загрузился", "err"], found: ["не читали", ""], skipped: ["пропущен", ""] };
+
+async function refreshResearchBadge() {
+  try {
+    const r = await api("/api/v1/research?limit=1");
+    $("research-badge").hidden = !r.running;
+    $("research-badge").textContent = String(r.running);
+  } catch { /* best-effort */ }
+}
+
+function researchPoll() {
+  clearTimeout(S.researchTimer);
+  S.researchTimer = setTimeout(() => { if (S.view === "research") loadResearch(); }, 2500);
+}
+
+async function loadResearch() {
+  return S.researchId ? openResearch(S.researchId) : researchList();
+}
+
+async function researchList() {
+  history.replaceState(null, "", "#research");
+  $("title").textContent = "Исследования";
+  $("topbar-actions").replaceChildren();
+  const r = await api("/api/v1/research?limit=100");
+  $("research-badge").hidden = !r.running;
+  $("research-badge").textContent = String(r.running);
+
+  const q = el("textarea", { rows: 3, maxlength: 2000, placeholder: "Например: какие есть бесплатные модели для распознавания русской речи и чем они отличаются?" });
+  const depth = el("select", {}, Object.entries(DEPTH_RU).map(([v, l]) =>
+    el("option", { value: v, selected: v === "standard" }, `${l} — ${DEPTH_HINT[v]}`)));
+  const start = el("button", { class: "primary", onclick: async () => {
+    const question = q.value.trim();
+    if (question.length < 3) { toast("Напишите вопрос", true); return; }
+    start.disabled = true;
+    try {
+      const rep = await post("/api/v1/research", { question, depth: depth.value });
+      S.researchId = rep.id;
+      loadResearch();
+    } catch (e) { toast(e.message, true); start.disabled = false; }
+  } }, "Начать исследование");
+
+  const rows = r.items.map((x) => {
+    const [st, kind] = RESEARCH_STATUS[x.status] || [x.status, ""];
+    const s = x.stats || {};
+    return el("div", { class: "research-row", onclick: () => { S.researchId = x.id; loadResearch(); } },
+      el("div", { class: "research-q" }, x.question),
+      el("div", { class: "row small muted" }, pill(st, kind), pill(DEPTH_RU[x.depth] || x.depth),
+        x.origin === "chat" ? el("span", {}, "из чата") : null,
+        ["queued", "running"].includes(x.status) && x.progress?.message ? el("span", {}, x.progress.message) : null,
+        x.status === "done" ? el("span", {}, `источников ${s.sources_read ?? 0} · фактов проверено ${s.verified ?? 0} из ${s.claims ?? 0}`) : null,
+        x.status === "failed" && x.error ? el("span", { class: "error" }, x.error.slice(0, 120)) : null,
+        el("span", { class: "spacer" }), el("span", {}, fmtDT(x.created_at))));
+  });
+  $("research").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Новое исследование"),
+      el("div", { class: "form" }, el("div", { class: "full" }, field("Вопрос", q)), field("Глубина", depth),
+        el("div", { class: "row full" }, el("span", { class: "spacer" }), start)),
+      el("p", { class: "muted small" }, "Ассистент составит план, найдёт и прочитает источники, выпишет факты с дословными цитатами, проверит цитаты по тексту страниц и напишет отчёт со ссылками [n]. Можно и словами в чате: «исследуй…». Результат придёт уведомлением.")),
+    el("div", { class: "card" }, el("h3", {}, "Все исследования"),
+      rows.length ? el("div", { class: "research-list" }, rows) : el("div", { class: "muted" }, "Исследований пока нет.")));
+  if (r.running) researchPoll();
+}
+
+function citeLinks(html) {
+  return html.replace(/\[(\d{1,3})\]/g, '<a href="#" class="cite" data-n="$1">[$1]</a>');
+}
+
+async function openResearch(id) {
+  let r;
+  try { r = await api(`/api/v1/research/${id}`); } catch (e) {
+    if (e.status === 404) { S.researchId = null; toast("Исследование не найдено", true); return researchList(); }
+    throw e;
+  }
+  if (S.view !== "research" || S.researchId !== id) return;
+  history.replaceState(null, "", `#research/${id}`);
+  $("title").textContent = "Исследование";
+  $("topbar-actions").replaceChildren();
+  topAction("← Все исследования", () => { S.researchId = null; loadResearch(); });
+  const running = ["queued", "running"].includes(r.status);
+  if (r.status === "done") topAction("Скачать .md", () => downloadResearch(r));
+  if (running) topAction("Остановить", async () => { await post(`/api/v1/research/${id}/cancel`); loadResearch(); });
+  topAction("Удалить", async () => {
+    if (!confirm("Удалить исследование вместе с источниками?")) return;
+    await api(`/api/v1/research/${id}`, { method: "DELETE" });
+    S.researchId = null; loadResearch();
+  });
+
+  const [st, kind] = RESEARCH_STATUS[r.status] || [r.status, ""];
+  const s = r.stats || {};
+  const stat = (label, v, k = "") => el("div", { class: `kpi ${k}` }, el("div", { class: "l" }, label), el("div", { class: "v" }, String(v ?? "—")));
+  const header = el("div", { class: "card" },
+    el("h3", {}, r.question),
+    el("div", { class: "row small muted" }, pill(st, kind), pill(DEPTH_RU[r.depth] || r.depth),
+      r.chat_id ? el("button", { class: "ghost small", onclick: () => { setView("chat"); openChat(r.chat_id); } }, "открыть чат") : null,
+      el("span", { class: "spacer" }), el("span", {}, `начато ${fmtDT(r.created_at)}`),
+      r.finished_at ? el("span", {}, ` · закончено ${fmtDT(r.finished_at)}`) : null),
+    running ? el("div", { class: "research-progress" }, el("span", { class: "spinner" }),
+      r.progress?.message || "Ждёт очереди…",
+      r.progress?.total ? ` (${r.progress.done || 0} из ${r.progress.total})` : "") : null,
+    r.error && r.status !== "cancelled" ? el("div", { class: "error" }, r.error) : null,
+    r.status === "done" ? el("div", { class: "kpis" }, stat("найдено ссылок", s.sources_found),
+      stat("прочитано", s.sources_read), stat("фактов проверено", `${s.verified ?? 0} / ${s.claims ?? 0}`),
+      stat("цитаты подтверждены", s.claims ? `${Math.round((s.verified_ratio || 0) * 100)}%` : "—", (s.verified_ratio ?? 1) < 0.7 ? "warn" : ""),
+      stat("время", s.seconds != null ? fmtMs(s.seconds * 1000) : "—")) : null);
+
+  const plan = r.plan?.subquestions || [];
+  const planCard = plan.length ? el("details", { class: "card" }, el("summary", {}, `План: подвопросов ${plan.length}`),
+    el("ol", {}, plan.map((p) => el("li", {}, p.question, el("div", { class: "muted small" }, (p.queries || []).join(" · ")))))) : null;
+
+  let reportCard = null;
+  if (r.report) {
+    const body = el("div", { class: "research-report msg-body" });
+    body.innerHTML = citeLinks(renderMarkdown(r.report));
+    body.addEventListener("click", (e) => {
+      const a = e.target.closest("a.cite");
+      if (!a) return;
+      e.preventDefault();
+      const row = document.getElementById(`src-${a.dataset.n}`);
+      if (row) {
+        row.scrollIntoView({ behavior: "smooth", block: "center" });
+        row.classList.add("flash");
+        setTimeout(() => row.classList.remove("flash"), 1500);
+      }
+    });
+    reportCard = el("div", { class: "card" }, el("h3", {}, "Отчёт"), body);
+  }
+
+  const claimsBy = {};
+  for (const c of r.claims || []) (claimsBy[c.source_n] ||= []).push(c);
+  const srcRows = (r.sources || []).filter((x) => x.status !== "found").map((x) => {
+    const [sst, sk] = SOURCE_STATUS[x.status] || [x.status, ""];
+    const cl = claimsBy[x.n] || [];
+    return el("div", { class: "research-src", id: `src-${x.n}` },
+      el("div", { class: "row" }, el("strong", {}, `[${x.n}]`),
+        el("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || x.url),
+        el("span", { class: "spacer" }), pill(sst, sk),
+        cl.length ? pill(`фактов ${x.verified}/${x.claims}`, x.verified ? "ok" : "warn") : null),
+      el("div", { class: "muted small src-url" }, x.url),
+      x.error ? el("div", { class: "muted small" }, x.error) : null,
+      cl.length ? el("details", {}, el("summary", { class: "small" }, "факты и цитаты"),
+        el("ul", { class: "claims" }, cl.map((c) => el("li", { class: c.verified ? "ok" : "bad" },
+          el("span", { title: c.verified ? "цитата найдена в тексте страницы" : `цитата не найдена (совпадение ${Math.round(c.score * 100)}%)` }, c.verified ? "✓ " : "✗ "),
+          c.claim, c.quote ? el("div", { class: "quote" }, `«${c.quote}»`) : null)))) : null);
+  });
+  const notRead = (r.sources || []).filter((x) => x.status === "found").length;
+  const srcCard = srcRows.length || notRead ? el("div", { class: "card" }, el("h3", {}, "Источники"),
+    srcRows, notRead ? el("p", { class: "muted small" }, `Ещё найденных ссылок, которые не понадобились: ${notRead}.`) : null) : null;
+
+  $("research").replaceChildren(...[header, planCard, reportCard, srcCard].filter(Boolean));
+  if (running) researchPoll();
+  refreshResearchBadge();
+}
+
+async function downloadResearch(r) {
+  try {
+    const resp = await fetch(`/api/v1/research/${r.id}/download`, { headers: { Authorization: `Bearer ${S.token}` } });
+    if (!resp.ok) throw new Error(await resp.text());
+    const url = URL.createObjectURL(await resp.blob());
+    const a = el("a", { href: url, download: `${r.question.slice(0, 60).replace(/[\\/:*?"<>|]+/g, "_")}.md` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) { toast(`Не скачано: ${e.message}`, true); }
+}
+
+// ---------------------------------------------------------------- uploads (chat composer)
+async function uploadFiles(files) {
+  const input = $("input");
+  for (const f of files) {
+    try {
+      const resp = await fetch(`/api/v1/files?name=${encodeURIComponent(f.name)}`, {
+        method: "POST", body: f,
+        headers: { Authorization: `Bearer ${S.token}`, "Content-Type": "application/octet-stream" } });
+      if (!resp.ok) {
+        let d = await resp.text();
+        try { d = JSON.parse(d).detail ?? d; } catch { /* plain text */ }
+        throw new Error(d);
+      }
+      const r = await resp.json();
+      input.value = `${input.value.trim() ? `${input.value.trimEnd()}\n` : ""}Файл: ${r.path}\n`;
+      toast(`Загружено: ${r.path} (${bytes(r.size)})`);
+    } catch (e) { toast(`${f.name}: не загружено — ${e.message}`, true); }
+  }
+  autoGrow();
+  input.focus();
+}
+
 // ---------------------------------------------------------------- notifications (client)
 async function refreshNotifBadge() {
   try {
@@ -1479,6 +1679,8 @@ function followLink(link) {
   if (!link) return;
   const m = link.match(/^#chat\/(.+)$/);
   if (m) { setView("chat"); openChat(m[1]); return; }
+  const r = link.match(/^#research\/(.+)$/);
+  if (r) { S.researchId = r[1]; setView("research"); return; }
   const v = link.slice(1);
   if (VIEWS[v]) setView(v);
 }
@@ -1486,7 +1688,7 @@ function followLink(link) {
 async function loadNotifications() {
   const r = await api("/api/v1/notifications?limit=100");
   topActionOnce("Прочитать все", async () => { await post("/api/v1/notifications/read", {}); loadNotifications(); });
-  const KIND = { reminder: "⏰", automation: "🤖", digest: "☀", approval: "✋", test: "🔔" };
+  const KIND = { reminder: "⏰", automation: "🤖", digest: "☀", approval: "✋", research: "🔎", test: "🔔" };
   const items = r.items.map((n) => el("div", { class: `notif ${n.read_at ? "" : "unread"}` },
     el("div", { class: "row" }, el("span", {}, KIND[n.kind] || "🔔"), el("strong", {}, n.title), el("span", { class: "spacer" }),
       n.channels?.telegram && !n.channels.telegram.skipped ? pill(n.channels.telegram.ok ? "Telegram ✓" : "Telegram ✗", n.channels.telegram.ok ? "ok" : "err") : null,
@@ -1509,6 +1711,7 @@ function onNotification(d) {
   if (S.view === "notifications") loadNotifications();
   if (S.view === "tasks") loadTasks();
   if (S.view === "automations") loadAutomations();
+  if (d.kind === "research") { refreshResearchBadge(); if (S.view === "research") loadResearch(); }
   try {
     if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
       const n = new Notification(d.title, { body: (d.body || "").slice(0, 300), tag: d.id });
@@ -1716,6 +1919,8 @@ document.addEventListener("click", () => {
 }, { once: true });
 $("new-chat").addEventListener("click", newChat);
 $("composer").addEventListener("submit", send);
+$("attach").addEventListener("click", () => $("attach-file").click());
+$("attach-file").addEventListener("change", (e) => uploadFiles([...e.target.files]).finally(() => { e.target.value = ""; }));
 $("cancel").addEventListener("click", () => cancelRun());
 $("input").addEventListener("input", autoGrow);
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) send(e); });

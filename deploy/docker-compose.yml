@@ -27,5 +27,37 @@ services:
       timeout: 3s
       retries: 10
 
+  # Own metasearch for research (stage 6): many engines, JSON API, no keys.
+  # Optional — started only with the "search" profile:
+  #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile search up -d
+  # then in server/.env: CA_SEARXNG_URL=http://127.0.0.1:8888
+  searxng:
+    image: searxng/searxng:latest
+    profiles: ["search"]
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:${SEARXNG_PORT:-8888}/
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
+    configs:
+      # inline config instead of a bind mount (no Docker Desktop file sharing needed)
+      - source: searxng_settings
+        target: /etc/searxng/settings.yml
+
+configs:
+  searxng_settings:
+    content: |
+      use_default_settings: true
+      server:
+        secret_key: "${SEARXNG_SECRET:-set-SEARXNG_SECRET-in-deploy-env}"
+        limiter: false
+        image_proxy: false
+      search:
+        safe_search: 0
+        default_lang: "auto"
+        formats: [html, json]
+      ui:
+        default_locale: "ru"
+
 volumes:
   pgdata:
