@@ -16,10 +16,12 @@ from coreassistant.api.rest import (
     files,
     google,
     health,
+    home,
     homeassistant,
     mcp_admin,
     memory,
     monitors,
+    pairing,
     research,
     runs,
     tasks,
@@ -59,6 +61,8 @@ def create_app(settings: Settings | None = None, *, gateway: Gateway | None = No
     app.include_router(google.router)
     app.include_router(homeassistant.router)
     app.include_router(monitors.router)
+    app.include_router(pairing.router)
+    app.include_router(home.router)
     app.include_router(session.router)
     app.include_router(ui.router)
     return app

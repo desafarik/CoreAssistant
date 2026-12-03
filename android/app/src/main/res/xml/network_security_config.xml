@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The server lives on the home LAN over plain HTTP (no public domain, so no certificate).
+     Traffic never leaves the home network; switch to HTTPS once the server is exposed. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

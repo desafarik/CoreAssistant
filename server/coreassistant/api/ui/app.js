@@ -1017,7 +1017,24 @@ async function loadDevices() {
         if (r.self) logout("Вы отозвали собственный токен."); else loadDevices();
       } catch (e) { toast(e.message, true); }
     } }, "Отозвать"))));
+  const pairOut = el("div");
+  const pairBtn = el("button", { class: "primary", onclick: async () => {
+    try {
+      const r = await post("/api/v1/admin/pairing", { name: "Телефон" });
+      const addr = r.urls[0] || "(адрес этого компьютера в домашней сети не найден)";
+      pairOut.replaceChildren(el("div", { class: "secret-box" },
+        el("div", {}, "В приложении CoreAssistant на телефоне введите:"),
+        el("div", {}, "Адрес сервера: ", el("code", {}, addr)),
+        r.urls.length > 1 ? el("div", { class: "muted small" }, `другие адреса: ${r.urls.slice(1).join(", ")}`) : null,
+        el("div", {}, "Код: ", el("code", { style: "font-size: 22px; letter-spacing: 4px" }, r.code)),
+        el("div", { class: "muted small" }, "Код действует 10 минут и один раз. Телефон должен быть в той же Wi-Fi сети, а сервер — запущен с --host 0.0.0.0 (см. README).")));
+      setTimeout(() => { if (pairOut.isConnected) loadDevices(); }, r.expires_in * 1000);
+    } catch (e) { toast(e.message, true); }
+  } }, "📱 Подключить телефон");
   $("devices").replaceChildren(
+    el("div", { class: "card" }, el("h3", {}, "Телефон"),
+      el("p", { class: "small" }, "Приложение для Android подключается по коду: нажмите кнопку и введите код в приложении."),
+      el("div", { class: "row" }, pairBtn), pairOut),
     el("div", { class: "card" }, el("h3", {}, "Новое устройство"),
       el("div", { class: "row" }, name, role, el("button", { class: "primary", onclick: async () => {
         if (!name.value.trim()) return toast("Укажите название", true);

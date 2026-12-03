@@ -31,3 +31,9 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/local.properties
+android/.kotlin/
+android/app/build/
+android/build.log
+android/.gradle/
+android/build/
