@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from coreassistant import __version__
 from coreassistant.api.rest import (
     admin,
+    alarms,
     approvals,
     chats,
     files,
@@ -26,6 +27,7 @@ from coreassistant.api.rest import (
     runs,
     tasks,
     ui,
+    vitals,
     voice,
 )
 from coreassistant.api.state import build_state, close_state
@@ -63,6 +65,8 @@ def create_app(settings: Settings | None = None, *, gateway: Gateway | None = No
     app.include_router(monitors.router)
     app.include_router(pairing.router)
     app.include_router(home.router)
+    app.include_router(vitals.router)
+    app.include_router(alarms.router)
     app.include_router(session.router)
     app.include_router(ui.router)
     return app

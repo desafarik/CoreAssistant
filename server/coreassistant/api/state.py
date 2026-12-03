@@ -19,6 +19,7 @@ from coreassistant.agent.research.engine import ResearchEngine
 from coreassistant.agent.runtime import AgentRuntime, RunBudget
 from coreassistant.agent.store import RunStore
 from coreassistant.agent.summary import ChatSummarizer
+from coreassistant.alarms.service import AlarmService
 from coreassistant.api import telegram_menu
 from coreassistant.audit.log import AuditLog
 from coreassistant.config import Settings
@@ -43,6 +44,7 @@ from coreassistant.scheduler.worker import Worker
 from coreassistant.tasks.automations import AutomationService, DigestService
 from coreassistant.tasks.service import TaskService
 from coreassistant.tools.builtin import (
+    alarm_tools,
     calendar_tools,
     home_tools,
     mail_tools,
@@ -51,11 +53,13 @@ from coreassistant.tools.builtin import (
     register_all,
     research_tools,
     task_tools,
+    vitals_tools,
     web,
 )
 from coreassistant.tools.hub import ToolHub
 from coreassistant.tools.policy import Policy
 from coreassistant.tools.providers.mcp import MCPManager
+from coreassistant.vitals.store import VitalsStore
 from coreassistant.voice.engine import VoiceEngine
 
 
@@ -96,6 +100,8 @@ class AppState:
     google: GoogleAccount
     monitors: MonitorService
     home: HomeAssistant | None = None
+    vitals: VitalsStore | None = None
+    alarms: AlarmService | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -190,6 +196,12 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
                               mail_search=mail_search)
     for tool in monitor_tools.tools(monitors):
         hub.register(tool)
+    vitals = VitalsStore(sessions, tz)
+    alarms = AlarmService(sessions, tz, store)
+    for tool in alarm_tools.tools(alarms):
+        hub.register(tool)
+    for tool in vitals_tools.tools(vitals):
+        hub.register(tool)
     if settings.ocr_enabled:
         ocr.configure(settings.ocr_tesseract, settings.resolved_ocr_dir(), settings.ocr_threads)
     voice = VoiceEngine(settings.resolved_voice_dir(), ffmpeg=settings.ffmpeg,
@@ -210,6 +222,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     state._tz_ref = tz_ref
     await config.load()
     state.home = home
+    state.vitals = vitals
+    state.alarms = alarms
     await google.load()
     await home.load()
     from coreassistant.api.rest.voice import load_choice  # noqa: PLC0415

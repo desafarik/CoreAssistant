@@ -528,3 +528,44 @@ class Monitor(Base):
     origin: Mapped[str] = mapped_column(String(20), default="panel")  # panel | chat
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class VitalSample(Base):
+    """One health measurement synced from the phone (Health Connect): heart rate, steps,
+    sleep stage, SpO2… Raw data stays here; the assistant sees only summaries made by code."""
+
+    __tablename__ = "vital_samples"
+    __table_args__ = (Index("ix_vital_samples_kind_start", "kind", "start_at"),)
+
+    id: Mapped[int] = mapped_column(SeqType, primary_key=True, autoincrement=True)
+    uid: Mapped[str] = mapped_column(String(160), unique=True)  # record id[:index] — idempotent
+    kind: Mapped[str] = mapped_column(String(20))  # hr | rest_hr | hrv | steps | sleep | spo2 …
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    value: Mapped[float] = mapped_column(Float, default=0.0)
+    value2: Mapped[float | None] = mapped_column(Float)  # e.g. diastolic pressure
+    text: Mapped[str] = mapped_column(String(40), default="")  # sleep stage, exercise type
+    source: Mapped[str] = mapped_column(String(80), default="")  # app that wrote it
+    device_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Alarm(Base):
+    """A phone alarm (stage 8). The server is the source of truth so the assistant can manage
+    alarms; the phone app schedules them in AlarmManager and rings."""
+
+    __tablename__ = "alarms"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    hour: Mapped[int] = mapped_column(Integer)
+    minute: Mapped[int] = mapped_column(Integer)
+    days: Mapped[list[int]] = mapped_column(JSONType, default=list)  # 0=Mon…6=Sun; [] = once
+    date: Mapped[str | None] = mapped_column(String(10))  # YYYY-MM-DD for a one-off on a day
+    label: Mapped[str] = mapped_column(String(100), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    skip_until: Mapped[str | None] = mapped_column(String(10))  # repeating: skip days <= this
+    snooze_min: Mapped[int] = mapped_column(Integer, default=10)
+    vibrate: Mapped[bool] = mapped_column(Boolean, default=True)
+    origin: Mapped[str] = mapped_column(String(20), default="phone")  # phone | chat | panel
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

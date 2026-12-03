@@ -32,6 +32,8 @@ class App : Application() {
         super.onCreate()
         Prefs.init(this)
         Notes.channels(this)
+        if (Prefs.healthEnabled) Health.schedule(this)
+        Alarms.load(this)
     }
 }
 
@@ -158,7 +160,7 @@ class LiveService : Service() {
         scope.launch {
             Live.connected.collectLatest { online ->
                 Notes.post(this@LiveService, Notes.ID_LIVE, Notes.live(this@LiveService, online))
-                if (online) syncApprovals()
+                if (online) { syncApprovals(); Alarms.refresh(this@LiveService) }
             }
         }
         scope.launch { Live.events.collect { handle(it) } }
@@ -190,6 +192,7 @@ class LiveService : Service() {
                     data.str("title").ifEmpty { data.str("tool") }, data.str("reason"))
             }
             "approval_resolved" -> Notes.approvalDone(this, data.str("approval_id"))
+            "alarms_changed" -> if (!replay) Alarms.refreshSoon(this)
             "notification" -> if (!replay) {
                 val id = 5000 + (data.str("id").hashCode() and 0xffffff)
                 Notes.simple(this, Notes.CH_NOTIFY, id, data.str("title"), plainText(data.str("body")))

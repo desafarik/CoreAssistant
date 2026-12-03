@@ -80,6 +80,21 @@ object Prefs {
 
     val paired: Boolean get() = baseUrl.isNotEmpty() && token.isNotEmpty()
 
+    // Health Connect sync: on/off, and per data type the time up to which it was sent
+    var healthEnabled: Boolean
+        get() = sp.getBoolean("health", false)
+        set(v) = sp.edit().putBoolean("health", v).apply()
+    var healthLastSync: Long
+        get() = sp.getLong("health_last", 0L)
+        set(v) = sp.edit().putLong("health_last", v).apply()
+    fun healthSince(kind: String): Long = sp.getLong("health_since_$kind", 0L)
+    fun setHealthSince(kind: String, ms: Long) = sp.edit().putLong("health_since_$kind", ms).apply()
+    fun healthReset() {
+        val e = sp.edit()
+        sp.all.keys.filter { it.startsWith("health_since_") }.forEach { e.remove(it) }
+        e.apply()
+    }
+
     fun forget() {
         sp.edit().remove("token").remove("seq").apply()
     }
@@ -241,6 +256,20 @@ object Api {
     suspend fun homeToggle(entityId: String) =
         sendJson("POST", "/api/v1/home/toggle", buildJsonObject { put("entity_id", entityId) })
     suspend fun homeLightsOff() = sendJson("POST", "/api/v1/home/lights_off")
+
+    // health (Health Connect -> server)
+    suspend fun vitalsIngest(samples: JsonArray) =
+        sendJson("POST", "/api/v1/vitals/ingest", buildJsonObject { put("samples", samples) })
+    suspend fun vitalsStatus() = getJson("/api/v1/vitals/status")
+    suspend fun vitalsSummary(days: Int) = getJson("/api/v1/vitals/summary?days=$days")
+
+    // alarms
+    suspend fun alarms() = getJson("/api/v1/alarms").arr()
+    suspend fun alarmCreate(body: JsonObject) = sendJson("POST", "/api/v1/alarms", body)
+    suspend fun alarmPatch(id: String, body: JsonObject) = sendJson("PATCH", "/api/v1/alarms/$id", body)
+    suspend fun alarmDelete(id: String) = sendJson("DELETE", "/api/v1/alarms/$id")
+    suspend fun alarmSkip(id: String) = sendJson("POST", "/api/v1/alarms/$id/skip")
+    suspend fun alarmFired(id: String) = sendJson("POST", "/api/v1/alarms/$id/fired")
 }
 
 // ---------------------------------------------------------------- live events (/ws/session)

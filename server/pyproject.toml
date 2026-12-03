@@ -80,6 +80,8 @@ source_modules = [
     "coreassistant.events",
     "coreassistant.db",
     "coreassistant.auth",
+    "coreassistant.vitals",
+    "coreassistant.alarms",
 ]
 forbidden_modules = ["coreassistant.api"]
 

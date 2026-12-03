@@ -72,10 +72,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.coreassistant.app.ui.AlarmsScreen
 import com.coreassistant.app.ui.AppTheme
 import com.coreassistant.app.ui.AssistantAvatar
 import com.coreassistant.app.ui.ChatScreen
 import com.coreassistant.app.ui.ChatsTab
+import com.coreassistant.app.ui.HealthScreen
 import com.coreassistant.app.ui.HomeTab
 import com.coreassistant.app.ui.InboxTab
 import com.coreassistant.app.ui.MemoryScreen
@@ -94,13 +96,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.auto(0, 0), navigationBarStyle = SystemBarStyle.auto(0, 0))
         super.onCreate(savedInstanceState)
-        openChat.value = intent?.getStringExtra("chat_id")
+        openChat.value = intent?.getStringExtra("chat_id") ?: intent?.getStringExtra("open")?.let { "@$it" }
         setContent { AppTheme { Root(openChat) } }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringExtra("chat_id")?.let { openChat.value = it }
+        (intent.getStringExtra("chat_id") ?: intent.getStringExtra("open")?.let { "@$it" })?.let { openChat.value = it }
     }
 
     override fun onStart() {
@@ -127,6 +129,8 @@ sealed interface Route {
     data object Notifications : Route
     data object Usage : Route
     data object Settings : Route
+    data object Health : Route
+    data object Alarms : Route
 }
 
 class Nav {
@@ -162,13 +166,20 @@ fun Root(openChat: MutableState<String?>) {
         return
     }
     val nav = remember { Nav() }
+    val scope = rememberCoroutineScope()
     val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33 && !granted(ctx, Manifest.permission.POST_NOTIFICATIONS)) {
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    LaunchedEffect(openChat.value) { openChat.value?.let { nav.openChat(it); openChat.value = null } }
+    LaunchedEffect(openChat.value) {
+        openChat.value?.let {
+            if (it == "@alarms") { nav.stack.removeAll { r -> r == Route.Alarms }; nav.go(Route.Alarms) }
+            else if (!it.startsWith("@")) nav.openChat(it)
+            openChat.value = null
+        }
+    }
     val online by Live.connected.collectAsState()
     LaunchedEffect(online) { if (online) Badges.refresh() }
     LaunchedEffect(Unit) {
@@ -197,6 +208,16 @@ fun Root(openChat: MutableState<String?>) {
             Route.Notifications -> NotificationsScreen(onBack = { nav.back() }, onChat = { nav.openChat(it) })
             Route.Usage -> UsageScreen { nav.back() }
             Route.Settings -> SettingsScreen(onBack = { nav.back() }, onUnpair = unpair)
+            Route.Alarms -> AlarmsScreen { nav.back() }
+            Route.Health -> HealthScreen(onBack = { nav.back() }, onAsk = { text ->
+                scope.launch {
+                    runCatching {
+                        val id = Api.createChat("Здоровье").str("id")
+                        Api.send(id, text)
+                        nav.openChat(id)
+                    }
+                }
+            })
         }
     }
 }

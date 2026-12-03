@@ -23,12 +23,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Hearing
 import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Payments
@@ -120,6 +122,8 @@ fun MoreTab(onGo: (Route) -> Unit) {
         LazyColumn(Modifier.padding(pad), contentPadding = PaddingValues(bottom = 24.dp)) {
             item { SectionTitle("Ассистент") }
             item { NavRow(Icons.Outlined.Notifications, "Уведомления", if (unread > 0) "непрочитанных: $unread" else "напоминания, дайджест, слежение") { onGo(Route.Notifications) } }
+            item { NavRow(Icons.Outlined.Alarm, "Будильники", "звонят с телефона, ассистент может ставить и менять") { onGo(Route.Alarms) } }
+            item { NavRow(Icons.Outlined.MonitorHeart, "Здоровье", "пульс, сон, шаги и напряжение по данным часов") { onGo(Route.Health) } }
             item { NavRow(Icons.Outlined.Psychology, "Память", "что ассистент знает о вас") { onGo(Route.Memory) } }
             item { NavRow(Icons.Outlined.Science, "Исследования", "отчёты по нескольким источникам со ссылками") { onGo(Route.Research) } }
             item { NavRow(Icons.Outlined.Payments, "Расходы", "сколько стоят ответы модели") { onGo(Route.Usage) } }

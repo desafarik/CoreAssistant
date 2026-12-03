@@ -50,6 +50,8 @@ DEFAULT_GRANTS: dict[str, list[Grant]] = {
         Grant("mail.*", Risk.REVERSIBLE),  # mail.send is L4: always asks
         Grant("monitors.*", Risk.REVERSIBLE),
         Grant("ha.*", Risk.REVERSIBLE),  # ha.action is L3: always asks
+        Grant("health.*", Risk.READ),
+        Grant("alarms.*", Risk.REVERSIBLE),
     ],
     # Background automations: read, drafts, own tasks; anything riskier asks the user.
     "automation:*": [
@@ -63,6 +65,7 @@ DEFAULT_GRANTS: dict[str, list[Grant]] = {
         Grant("mail.read", Risk.READ),
         Grant("ha.devices", Risk.READ),
         Grant("ha.history", Risk.READ),
+        Grant("health.*", Risk.READ),
     ],
 }
 
