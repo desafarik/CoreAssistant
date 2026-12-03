@@ -75,12 +75,18 @@ class Tool(Protocol):
 
 
 class FunctionTool:
-    """Wrap a plain function (sync or async) as a Tool. Sync functions run in a thread."""
+    """Wrap a plain function (sync or async) as a Tool. Sync functions run in a thread.
+
+    ``precheck`` (optional, async): called before the user is asked to approve a call. It
+    raises ValueError when the call cannot succeed (the user is not bothered), or returns
+    a human-readable description shown in the approval card."""
 
     def __init__(self, spec: ToolSpec,
-                 fn: Callable[[dict, ToolContext], str | ToolResult | Awaitable[str | ToolResult]]):
+                 fn: Callable[[dict, ToolContext], str | ToolResult | Awaitable[str | ToolResult]],
+                 precheck: Callable[[dict], Awaitable[str]] | None = None):
         self.spec = spec
         self._fn = fn
+        self.precheck = precheck
 
     async def invoke(self, args: dict, ctx: ToolContext) -> ToolResult:
         if asyncio.iscoroutinefunction(self._fn):

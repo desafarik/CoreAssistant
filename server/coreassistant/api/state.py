@@ -19,6 +19,7 @@ from coreassistant.agent.research.engine import ResearchEngine
 from coreassistant.agent.runtime import AgentRuntime, RunBudget
 from coreassistant.agent.store import RunStore
 from coreassistant.agent.summary import ChatSummarizer
+from coreassistant.api import telegram_menu
 from coreassistant.audit.log import AuditLog
 from coreassistant.config import Settings
 from coreassistant.db.engine import make_engine, make_sessionmaker
@@ -211,6 +212,8 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
     state.home = home
     await google.load()
     await home.load()
+    from coreassistant.api.rest.voice import load_choice  # noqa: PLC0415
+    await load_choice(state)
     await config.apply(state)
     tz_ref["tz"] = config.current.timezone
 
@@ -235,8 +238,10 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
         spec = next((s for s in hub.specs() if s.id == row.tool_id), None)
         args = ", ".join(f"{k}={str(v)[:80]}" for k, v in (row.args or {}).items())
         title = spec.title if spec else row.tool_id
+        # a tool precheck already put a readable description into the reason
+        body = row.reason if "\n\n" in row.reason else f"{row.reason}\n{args}"
         await notifier.send("approval", f"Нужно подтверждение: {title}",
-                            f"{row.reason}\n{args}"[:1500], link="#inbox",
+                            body[:3000], link="#inbox",
                             data={"approval_id": str(row.id)},
                             buttons=[{"text": "✅ Разрешить", "data": f"ap:{row.id}:y"},
                                      {"text": "❌ Отклонить", "data": f"ap:{row.id}:n"}])
@@ -264,6 +269,7 @@ async def build_state(settings: Settings, *, gateway: Gateway | None = None,
 
     telegram.manager, telegram.approvals, telegram.audit = manager, approvals, audit
     telegram.on_stop = engage_kill_switch
+    telegram_menu.install(telegram, digest=digest, tasks=tasks, home=home, tz=tz, audit=audit)
     await telegram.load()
     await telegram.start()
 

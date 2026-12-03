@@ -78,7 +78,10 @@
             <button id="attach" type="button" class="ghost icon" title="Загрузить файл для анализа (в папку uploads/)">📎</button>
             <input id="attach-file" type="file" multiple hidden>
             <button id="mic" type="button" class="ghost icon" title="Голосом: нажмите, говорите, нажмите ещё раз — сообщение уйдёт. Esc — отмена">🎤</button>
+            <button id="dialog" type="button" class="ghost icon" title="Разговор голосом: говорите свободно, ассистент отвечает вслух; его можно перебить. Нажмите ещё раз или скажите «хватит», чтобы закончить">🎧</button>
+            <button id="wake" type="button" class="ghost icon" title="Слово-активатор">👂</button>
             <button id="autospeak" type="button" class="ghost icon" title="Озвучивать ответы на голосовые сообщения">🔊</button>
+            <span id="dialog-state" class="dialog-state" hidden></span>
             <textarea id="input" rows="1" placeholder="Сообщение…" title="Enter — отправить, Shift+Enter — перенос строки"></textarea>
             <button id="cancel" type="button" class="ghost" hidden>Остановить</button>
             <button id="send" type="submit" class="primary">Отправить</button>

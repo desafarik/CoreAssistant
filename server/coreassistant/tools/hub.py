@@ -50,6 +50,28 @@ class ToolHub:
     def schemas(self, tool_ids: list[str]) -> list[dict]:
         return [self._by_id[i].spec.function_schema() for i in tool_ids if i in self._by_id]
 
+    async def precheck(self, function_name: str, args: dict) -> tuple[str | None, str]:
+        """Before asking the user: -> (error, description). error is set when the call
+        would fail anyway (bad arguments, or the tool's own precheck refused)."""
+        tool = self._by_fn.get(function_name)
+        if tool is None:
+            return f"неизвестный инструмент {function_name}", ""
+        try:
+            jsonschema.validate(args, tool.spec.input_schema)
+        except jsonschema.ValidationError as e:
+            return f"Ошибка аргументов: {e.message}", ""
+        check = getattr(tool, "precheck", None)
+        if check is None:
+            return None, ""
+        try:
+            return None, (await asyncio.wait_for(check(args), timeout=tool.spec.timeout_s)) or ""
+        except ValueError as e:
+            return f"Ошибка: {e}", ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # a broken precheck must not block approvals
+            return None, f"(предпроверка не удалась: {type(e).__name__})"
+
     async def invoke(self, function_name: str, raw_args: str | dict,
                      ctx: ToolContext) -> ToolResult:
         tool = self._by_fn.get(function_name)

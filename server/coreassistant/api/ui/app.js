@@ -419,6 +419,7 @@ async function send(ev, opts = {}) {
     const acc = await post(`/api/v1/chats/${S.chatId}/messages`, { text, client_msg_id: uuid() });
     S.activeByChat.set(S.chatId, acc.run_id);
     if (opts.voice) VOICE.runs.add(acc.run_id);
+    if (opts.dialog) DLG.runs.set(acc.run_id, { buf: "", code: false, table: false, said: false });
     runView(acc.run_id, S.chatId);
   } catch (e) {
     box.append(el("div", { class: "msg assistant" }, el("div", { class: "err" }, `Не отправлено: ${e.message}`)));
@@ -465,6 +466,12 @@ function handleEvent(ev) {
     if (chatId !== S.chatId || S.view !== "chat") toast(`Нужно подтверждение: ${toolName(ev.data.tool)} — откройте «Входящие»`);
   }
   if (ev.type === "approval_resolved") refreshInboxBadge();
+  // dialogue mode speaks its answers wherever the user is in the panel
+  if (DLG.runs.has(ev.run_id) && !ev.replay) {
+    if (ev.type === "token") dlgFeed(ev.run_id, (ev.data || {}).text || "");
+    if (ev.type === "approval_required") dlgSay("Нужно ваше подтверждение — оно на экране.");
+    if (ev.type === "run_finished") dlgFlush(ev.run_id, (ev.data || {}).status);
+  }
   if (chatId !== S.chatId || S.view !== "chat") {
     if (ev.type === "run_started" || ev.type === "run_finished") loadChats();
     return;
@@ -522,7 +529,7 @@ function toolCard(r, d) {
       } catch (e) { toast(e.message, true); }
     };
     t.actions.replaceChildren(
-      el("span", { class: "small" }, `Требуется ваше решение: ${d.reason || ""}`),
+      el("span", { class: "small" }, `Требуется ваше решение: ${(d.reason || "").split("\n")[0]}${(d.reason || "").includes("\n") ? " (подробности ниже)" : ""}`),
       el("button", { class: "primary small", onclick: () => decide(true) }, "Разрешить"),
       el("button", { class: "ghost small", onclick: () => decide(false) }, "Отклонить"),
       el("button", { class: "ghost small", onclick: () => setView("inbox") }, "Изменить аргументы…"));
@@ -1077,12 +1084,56 @@ async function loadSystem() {
     el("div", { id: "tg-slot" }),
     el("div", { id: "google-slot" }),
     el("div", { id: "ha-slot" }),
+    el("div", { id: "voice-slot" }),
     el("div", { class: "card" }, el("h3", {}, "Выполняются сейчас"),
       active.length ? el("table", { class: "table" }, el("thead", {}, el("tr", {}, ["Чат", "Начат", "Статус", ""].map((h) => el("th", {}, h)))), el("tbody", {}, active))
         : el("div", { class: "muted" }, "Ничего не выполняется.")));
   $("tg-slot").replaceWith(await telegramCard());
   $("google-slot").replaceWith(await googleCard());
   $("ha-slot").replaceWith(await homeCard());
+  $("voice-slot").replaceWith(await voiceCard());
+}
+
+const VOICE_ABOUT = { dmitri: "мужской, высокий", ruslan: "мужской, ниже и спокойнее",
+  denis: "мужской", irina: "женский" };
+const VOICE_SAMPLE = "Добрый вечер! В спальне двадцать два градуса, окна закрыты. Завтра в десять утра — встреча с Ольгой.";
+
+async function voiceCard() {
+  let s;
+  try { s = await api("/api/v1/voice"); } catch (e) { return el("div", { class: "card error" }, e.message); }
+  const card = el("div", { class: "card" });
+  const head = el("div", { class: "card-head" }, el("h3", {}, "Голос ассистента"),
+    s.available ? pill(s.voice || "—", "ok") : pill("не настроен"));
+  if (!s.available) { card.append(head, el("div", { class: "small muted" }, s.problems.join("; "))); return card; }
+  const speed = el("input", { type: "range", min: "0.7", max: "1.4", step: "0.05", value: String(1 / (s.speed || 1)) });
+  const speedLbl = el("span", { class: "small muted" });
+  const showSpeed = () => { speedLbl.textContent = `темп ×${Number(speed.value).toFixed(2)}`; };
+  showSpeed();
+  speed.oninput = showSpeed;
+  // Piper "speed" is a length scale: 1/tempo. The slider shows tempo, which reads naturally.
+  speed.onchange = async () => {
+    try { await put("/api/v1/voice", { speed: Number((1 / Number(speed.value)).toFixed(3)) }); toast("Темп сохранён"); }
+    catch (e) { toast(e.message, true); }
+  };
+  const rows = s.voices.map((v) => {
+    const pick = el("input", { type: "radio", name: "tts-voice", checked: v === s.voice });
+    pick.onchange = async () => {
+      try { await put("/api/v1/voice", { voice: v }); head.querySelector(".pill").textContent = v; toast(`Голос: ${v}`); }
+      catch (e) { toast(e.message, true); }
+    };
+    const listen = el("button", { class: "ghost small", title: "Послушать этим голосом" }, "▶ послушать");
+    listen.onclick = async () => {
+      try { if (!pick.checked) { pick.checked = true; await pick.onchange(); } } catch { /* shown */ }
+      speak(VOICE_SAMPLE, listen);
+    };
+    return el("div", { class: "row" }, el("label", {}, pick, ` ${v}`),
+      el("span", { class: "small muted" }, VOICE_ABOUT[v] || ""), el("span", { class: "spacer" }), listen);
+  });
+  card.append(head,
+    el("p", { class: "small muted" }, "Озвучка ответов, голосовых в Telegram и разговора 🎧. Всё работает на этом компьютере. Выбор применяется сразу."),
+    ...rows,
+    el("div", { class: "row" }, el("span", { class: "small" }, "Медленнее"), speed, el("span", { class: "small" }, "Быстрее"), speedLbl));
+  return card;
 }
 
 async function setKill(engaged) {
@@ -1123,7 +1174,7 @@ async function loadInbox() {
         pill(RISK[a.risk] || `L${a.risk}`, a.risk >= 3 ? "err" : "warn"), el("span", { class: "spacer" }),
         pill(TOOL_STATUS[a.status] || a.status, { approved: "ok", rejected: "err", pending: "warn" }[a.status] || ""),
         el("span", { class: "muted small" }, pending ? `осталось ~${left} мин` : fmtDT(a.decided_at))),
-      el("div", { class: "small" }, el("strong", {}, "Почему спрашиваем: "), a.reason),
+      el("div", { class: "small pre-wrap" }, el("strong", {}, "Почему спрашиваем: "), a.reason),
       a.explanation ? el("div", { class: "expl" }, `Ассистент: ${a.explanation}`) : null,
       el("label", { class: "field" }, el("span", { class: "small muted" }, pending ? "Аргументы (можно исправить перед разрешением)" : "Аргументы"), argsBox),
       pending ? el("div", { class: "row" }, comment, el("span", { class: "spacer" }),
@@ -1845,6 +1896,7 @@ function setMic(state) {
 
 async function toggleMic() {
   if (VOICE.rec) { VOICE.rec.stop(); return; }
+  if (DLG.on) { toast("Сейчас идёт разговор голосом (🎧) — просто говорите"); return; }
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
     toast("Микрофон доступен только по https или на 127.0.0.1", true);
     return;
@@ -1919,6 +1971,335 @@ function renderAutospeak() {
   b.textContent = VOICE.autospeak ? "🔊" : "🔇";
   b.title = VOICE.autospeak ? "Ответы на голосовые сообщения читаются вслух (нажмите, чтобы выключить)"
     : "Ответы на голосовые сообщения не озвучиваются (нажмите, чтобы включить)";
+}
+
+// ---------------------------------------------------------------- voice dialogue (🎧)
+// Hands-free conversation: the microphone stays open, a simple energy VAD cuts phrases,
+// the server recognises them (local GigaAM) and the reply is spoken sentence by sentence
+// while the model is still writing it. Speaking over the assistant interrupts it.
+// No streaming ASR is needed: a phrase is recognised in a fraction of a second.
+const DLG = {
+  on: false, stream: null, ctx: null, src: null, proc: null, rate: 48000, state: "idle",
+  noise: 0.004, echo: 0.0, loud: 0, preroll: [], frames: [], inSpeech: false, silence: 0,
+  queue: [], playing: null, audio: null, synth: Promise.resolve(), epoch: 0,
+  runs: new Map(), spoken: "", stopping: false,
+  wake: (() => { try { return localStorage.getItem("ca.wake") === "1"; } catch { return false; } })(),
+  awakeUntil: 0, followUp: false,
+};
+// Wake word: in this mode phrases are recognised locally as usual, but only those starting
+// with the name go to the assistant; after an answer it keeps listening a few seconds.
+const DLG_WAKE = /^[\s,.!?-]*(?:(?:эй|слушай|окей|ок|о)[\s,]+)?(?:а+с+и+с+т+е+н+т\S*|ассистен\S*|помощни\S*)[\s,.!?-]*/i;
+const DLG_FOLLOW_MS = 8000;
+
+function dlgAwake() { return !DLG.wake || Date.now() < DLG.awakeUntil; }
+
+function dlgListenLabel() { return dlgAwake() ? "🟢 Слушаю" : "💤 Скажите «Ассистент…»"; }
+const DLG_FRAME = 2048;           // samples per frame (~43 ms at 48 kHz)
+const DLG_PREROLL = 12;           // frames kept before speech start (~0.5 s)
+const DLG_END_SILENCE_S = 0.8;    // a pause this long ends the phrase
+const DLG_MAX_S = 30;
+const DLG_QUIT = /^(хватит|стоп|выход|закончим|заканчиваем|пока|отбой)[\s.!,]*$/i;
+
+function dlgSetState(state, note) {
+  if (state === "listen" && DLG.followUp) { DLG.followUp = false; DLG.awakeUntil = Date.now() + DLG_FOLLOW_MS; }
+  DLG.state = state;
+  const label = { listen: dlgListenLabel(), hear: "🔴 Говорите…", think: "⏳ Думаю…",
+    speak: "🔊 Отвечаю — можно перебить", load: "⏳ Загружаю голос…" }[state] || "";
+  const box = $("dialog-state");
+  box.hidden = !DLG.on;
+  box.textContent = note || label;
+  box.className = `dialog-state ${state}`;
+  $("dialog").classList.toggle("on", DLG.on);
+}
+
+async function toggleDialog() {
+  if (DLG.on) return stopDialog();
+  if (!navigator.mediaDevices?.getUserMedia) { toast("Микрофон доступен только по https или на 127.0.0.1", true); return; }
+  if (!S.chatId) { toast("Сначала выберите или создайте чат", true); return; }
+  cancelMic();
+  stopSpeaking();
+  // The audio context must be created and resumed inside the click itself: created after an
+  // await, the browser may keep it suspended and the microphone silently delivers nothing.
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume().catch(() => {});
+  try {
+    DLG.stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) { ctx.close().catch(() => {}); toast(`Нет доступа к микрофону: ${e.message}`, true); return; }
+  DLG.on = true;
+  Object.assign(DLG, { noise: 0.004, echo: 0, loud: 0, preroll: [], frames: [], inSpeech: false,
+    silence: 0, spoken: "", queue: [], playing: null, stopping: false, level: 0, ready: false,
+    frameCount: 0, awakeUntil: 0, followUp: false });
+  DLG.runs.clear();
+  DLG.ctx = ctx;
+  DLG.rate = ctx.sampleRate;
+  DLG.src = ctx.createMediaStreamSource(DLG.stream);
+  DLG.proc = ctx.createScriptProcessor(DLG_FRAME, 1, 1);
+  DLG.proc.onaudioprocess = (e) => dlgFrame(new Float32Array(e.inputBuffer.getChannelData(0)));
+  DLG.src.connect(DLG.proc);
+  DLG.proc.connect(ctx.destination); // silent output; needed for processing to run
+  dlgSetState("load");
+  try { await voiceFetch("/api/v1/voice/warmup", { method: "POST" }); }
+  catch (e) { toast(`Голос: ${e.message}`, true); return stopDialog(); }
+  if (!DLG.on) return;
+  if (ctx.state !== "running") await ctx.resume().catch(() => {});
+  DLG.ready = true;
+  dlgSetState("listen");
+  dlgSay(DLG.wake ? "Я рядом. Скажите «Ассистент», когда понадоблюсь." : "Слушаю.");
+  // Watchdog: if no audio frames arrive the user sees why instead of silence.
+  setTimeout(() => {
+    if (DLG.on && DLG.ctx === ctx && DLG.frameCount === 0) {
+      toast(`Звук с микрофона не идёт (аудио: ${ctx.state}). Кликните по странице и включите 🎧 ещё раз`, true);
+    }
+  }, 2500);
+}
+
+function dlgLevel(rms) {
+  // Smoothed mic level shown in the status pill, so the user sees that they are heard.
+  DLG.level = Math.max(rms, DLG.level * 0.8);
+  if (!DLG.ready || !["listen", "hear"].includes(DLG.state)) return;
+  const n = Math.min(5, Math.round(Math.sqrt(DLG.level / 0.004)));
+  const bars = "▮".repeat(n) + "▯".repeat(5 - n);
+  const box = $("dialog-state");
+  const label = DLG.state === "hear" ? "🔴 Говорите…" : dlgListenLabel();
+  box.textContent = `${label} ${bars}`;
+}
+
+function renderWake() {
+  const b = $("wake");
+  b.classList.toggle("on", DLG.wake);
+  b.title = DLG.wake
+    ? "Слово-активатор включено: в разговоре 🎧 ассистент отвечает, только когда к нему обращаются «Ассистент, …». Нажмите, чтобы выключить"
+    : "Слово-активатор выключено: в разговоре 🎧 ассистент отвечает на всё сказанное. Нажмите, чтобы отвечал только на «Ассистент, …»";
+}
+
+function toggleWake() {
+  DLG.wake = !DLG.wake;
+  try { localStorage.setItem("ca.wake", DLG.wake ? "1" : "0"); } catch { /* private mode */ }
+  DLG.awakeUntil = 0;
+  renderWake();
+  toast(DLG.wake ? "👂 Теперь в разговоре 🎧 — только после слова «Ассистент»" : "👂 Слово-активатор выключено");
+  if (DLG.on && DLG.state === "listen") dlgSetState("listen");
+}
+
+function stopDialog() {
+  if (!DLG.on) return;
+  DLG.on = false;
+  dlgInterrupt();
+  try { DLG.proc?.disconnect(); DLG.src?.disconnect(); } catch { /* already closed */ }
+  DLG.ctx?.close().catch(() => {});
+  DLG.stream?.getTracks().forEach((t) => t.stop());
+  Object.assign(DLG, { ctx: null, src: null, proc: null, stream: null });
+  dlgSetState("idle");
+}
+
+function dlgSpeaking() { return Boolean(DLG.playing || DLG.queue.length); }
+
+function dlgFrame(x) {
+  if (!DLG.on) return;
+  let sum = 0;
+  for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
+  const rms = Math.sqrt(sum / x.length);
+  DLG.frameCount += 1;
+  dlgLevel(rms);
+  if (!DLG.ready) return;
+  const frameS = x.length / DLG.rate;
+  const speaking = dlgSpeaking();
+  if (!DLG.inSpeech) {
+    // Louder and longer while the assistant talks: its own voice leaks into the mic.
+    const base = Math.max(DLG.noise * 2.5, 0.006);
+    const thr = speaking ? Math.max(base, DLG.echo * 2.5, 0.03) : base;
+    const need = Math.ceil((speaking ? 0.4 : 0.25) / frameS);
+    DLG.preroll.push(x);
+    if (DLG.preroll.length > DLG_PREROLL) DLG.preroll.shift();
+    if (rms > thr) DLG.loud += 1;
+    else {
+      DLG.loud = 0;
+      if (speaking) DLG.echo = DLG.echo * 0.95 + rms * 0.05;
+      else DLG.noise = Math.min(0.05, DLG.noise * 0.98 + rms * 0.02);
+    }
+    if (DLG.loud >= need) {
+      DLG.inSpeech = true;
+      DLG.frames = DLG.preroll.slice();
+      DLG.preroll = [];
+      DLG.silence = 0;
+      // barge-in: stop talking at once; the run is cancelled once words are heard
+      if (dlgAwake() || speaking) dlgInterrupt();
+      dlgSetState("hear");
+    }
+    return;
+  }
+  DLG.frames.push(x);
+  DLG.silence = rms < Math.max(DLG.noise * 2, 0.005) ? DLG.silence + frameS : 0;
+  if (DLG.silence >= DLG_END_SILENCE_S || DLG.frames.length * frameS > DLG_MAX_S) {
+    DLG.inSpeech = false;
+    DLG.loud = 0;
+    const frames = DLG.frames;
+    DLG.frames = [];
+    dlgPhrase(frames);
+  }
+}
+
+function dlgWav(frames) {
+  const n = frames.reduce((a, f) => a + f.length, 0);
+  const all = new Float32Array(n);
+  let o = 0;
+  for (const f of frames) { all.set(f, o); o += f.length; }
+  const ratio = DLG.rate / 16000;
+  const len = Math.floor(n / ratio);
+  const pcm = new Int16Array(len);
+  for (let i = 0; i < len; i++) {
+    const a = Math.floor(i * ratio), b = Math.min(n, Math.floor((i + 1) * ratio));
+    let s = 0;
+    for (let j = a; j < b; j++) s += all[j];
+    const v = s / Math.max(1, b - a);
+    pcm[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+  }
+  const buf = new ArrayBuffer(44 + pcm.byteLength);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + pcm.byteLength, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, pcm.byteLength, true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+function dlgEchoLike(text) {
+  // The assistant's own voice recognised as the user's: most words were just spoken by it.
+  const words = text.toLowerCase().match(/[а-яёa-z0-9]{3,}/g) || [];
+  if (words.length === 0) return true;
+  const said = DLG.spoken.toLowerCase();
+  return words.filter((w) => said.includes(w)).length / words.length >= 0.7;
+}
+
+async function dlgPhrase(frames) {
+  const seconds = frames.reduce((a, f) => a + f.length, 0) / DLG.rate;
+  if (seconds < 0.5) { dlgSetState(dlgSpeaking() ? "speak" : "listen"); return; }
+  dlgSetState("think", "⏳ Распознаю…");
+  let text = "";
+  try {
+    const r = await (await voiceFetch("/api/v1/voice/transcribe", { method: "POST",
+      body: dlgWav(frames), headers: { "Content-Type": "application/octet-stream" } })).json();
+    text = (r.text || "").trim();
+  } catch (e) { toast(`Не распознано: ${e.message}`, true); }
+  if (!DLG.on) return;
+  if (!text || dlgEchoLike(text)) { dlgSetState(dlgActiveRun() ? "think" : "listen"); return; }
+  if (!dlgAwake() && !dlgActiveRun()) {
+    const m = text.match(DLG_WAKE);
+    if (!m) { dlgSetState("listen"); return; } // talk not addressed to the assistant
+    text = text.slice(m[0].length).trim();
+    if (!/[а-яёa-z0-9]/i.test(text)) { DLG.followUp = true; dlgSay("Да?"); return; }
+  }
+  if (DLG_QUIT.test(text)) { await dlgCancelRuns(); dlgSay("Хорошо, заканчиваем."); setTimeout(stopDialog, 1500); return; }
+  await dlgCancelRuns(); // a real phrase over a running answer: the user interrupted it
+  for (let i = 0; i < 80 && S.activeByChat.has(S.chatId); i++) await new Promise((r) => setTimeout(r, 100));
+  if (!DLG.on) return;
+  const input = $("input");
+  input.value = text;
+  DLG.awakeUntil = Date.now() + 120000; // stays awake while answering
+  DLG.followUp = true;
+  dlgSetState("think");
+  await send(null, { dialog: true });
+}
+
+function dlgActiveRun() {
+  const id = S.activeByChat.get(S.chatId);
+  return id && DLG.runs.has(id) ? id : null;
+}
+
+async function dlgCancelRuns() {
+  const id = S.activeByChat.get(S.chatId);
+  DLG.runs.clear(); // late tokens of the old answer are not spoken
+  if (id) { try { await cancelRun(id); } catch { /* finished meanwhile */ } }
+}
+
+function dlgInterrupt() {
+  DLG.epoch += 1;
+  DLG.queue = [];
+  DLG.synth = Promise.resolve();
+  if (DLG.audio) { DLG.audio.pause(); DLG.audio = null; }
+  if (DLG.playing?.url) URL.revokeObjectURL(DLG.playing.url);
+  DLG.playing = null;
+}
+
+// Reply text arrives token by token: speak each finished sentence right away.
+function dlgFeed(runId, text) {
+  const st = DLG.runs.get(runId);
+  if (!st) return;
+  st.buf += text;
+  for (;;) {
+    const m = st.buf.match(/\n+|[.!?…]+["»)]*\s+/);
+    if (!m) break;
+    const end = m.index + m[0].length;
+    dlgSegment(st, st.buf.slice(0, end));
+    st.buf = st.buf.slice(end);
+  }
+  if (st.buf.length > 280 && !st.code) { // a very long sentence: cut at a comma
+    const cut = Math.max(st.buf.lastIndexOf(", "), st.buf.lastIndexOf("; "));
+    if (cut > 80) { dlgSegment(st, st.buf.slice(0, cut + 1)); st.buf = st.buf.slice(cut + 2); }
+  }
+}
+
+function dlgFlush(runId, status) {
+  const st = DLG.runs.get(runId);
+  if (!st) return;
+  dlgSegment(st, st.buf);
+  DLG.runs.delete(runId);
+  if (status !== "succeeded" && status !== "cancelled" && !st.said) dlgSay("Не получилось ответить — подробности в чате.");
+  if (!dlgSpeaking()) dlgSetState("listen");
+}
+
+function dlgSegment(st, seg) {
+  for (const line of seg.split("\n")) {
+    const l = line.trim();
+    if (!l) continue;
+    if (l.startsWith("```")) { st.code = !st.code; if (st.code) dlgSay("Код — в чате."); continue; }
+    if (st.code) continue;
+    if (/^\|.*\|/.test(l)) { if (!st.table) dlgSay("Таблица — в чате."); st.table = true; continue; }
+    st.table = false;
+    if (/[а-яёa-z0-9]/i.test(l)) { st.said = true; dlgSay(l); }
+  }
+}
+
+function dlgSay(text) {
+  if (!DLG.on) return;
+  const epoch = DLG.epoch;
+  const p = DLG.synth = DLG.synth.then(async () => {
+    if (epoch !== DLG.epoch) return null;
+    try {
+      return await (await voiceFetch("/api/v1/voice/speak", { method: "POST",
+        body: JSON.stringify({ text }), headers: { "Content-Type": "application/json" } })).blob();
+    } catch { return null; } // nothing speakable in this piece
+  });
+  DLG.queue.push({ text, p, epoch });
+  dlgPlayNext();
+}
+
+async function dlgPlayNext() {
+  if (DLG.playing || !DLG.on) return;
+  const item = DLG.queue.shift();
+  if (!item) { if (!DLG.inSpeech) dlgSetState(dlgActiveRun() ? "think" : "listen"); return; }
+  DLG.playing = item;
+  const blob = await item.p;
+  if (item.epoch !== DLG.epoch || DLG.playing !== item) return;
+  if (!blob) { DLG.playing = null; dlgPlayNext(); return; }
+  item.url = URL.createObjectURL(blob);
+  const audio = new Audio(item.url);
+  DLG.audio = audio;
+  DLG.spoken = `${DLG.spoken} ${item.text}`.slice(-1500);
+  if (!DLG.inSpeech) dlgSetState("speak");
+  const done = () => {
+    if (DLG.playing !== item) return;
+    URL.revokeObjectURL(item.url);
+    DLG.audio = null;
+    DLG.playing = null;
+    dlgPlayNext();
+  };
+  audio.onended = done;
+  audio.onerror = done;
+  audio.play().catch(done);
 }
 
 // ---------------------------------------------------------------- uploads (chat composer)
@@ -2423,13 +2804,20 @@ $("new-chat").addEventListener("click", newChat);
 $("composer").addEventListener("submit", send);
 $("attach").addEventListener("click", () => $("attach-file").click());
 $("mic").addEventListener("click", toggleMic);
+$("dialog").addEventListener("click", toggleDialog);
+$("wake").addEventListener("click", toggleWake);
+renderWake();
 $("autospeak").addEventListener("click", () => {
   VOICE.autospeak = !VOICE.autospeak;
   try { localStorage.setItem("ca.autospeak", VOICE.autospeak ? "1" : "0"); } catch { /* storage off */ }
   if (!VOICE.autospeak) stopSpeaking();
   renderAutospeak();
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && (cancelMic() || VOICE.audio)) stopSpeaking(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (DLG.on) { stopDialog(); return; }
+  if (cancelMic() || VOICE.audio) stopSpeaking();
+});
 renderAutospeak();
 $("attach-file").addEventListener("change", (e) => uploadFiles([...e.target.files]).finally(() => { e.target.value = ""; }));
 $("cancel").addEventListener("click", () => cancelRun());

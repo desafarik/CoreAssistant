@@ -10,6 +10,7 @@ from coreassistant.integrations.homeassistant import (
     TOKEN_SECRET,
     HAError,
     HomeAssistant,
+    check_automation,
     is_text_like,
     normalize_url,
 )
@@ -44,6 +45,11 @@ class FakeHA:
                       "sensor.room_temp": "Спальня"}
         self.calls: list[tuple[str, dict]] = []
         self.history: list = []
+        self.automations = {"1700000000001": {"id": "1700000000001", "alias": "Моя ночь",
+                                              "triggers": [{"trigger": "time", "at": "23:00"}],
+                                              "actions": [{"action": "light.turn_off"}]}}
+        self.states["automation.my_night"] = st("automation.my_night", "on",
+                                                id="1700000000001", friendly_name="Моя ночь")
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         if req.headers.get("authorization") != f"Bearer {TOKEN}":
@@ -74,6 +80,23 @@ class FakeHA:
         if p.startswith("/api/history/period/"):
             assert req.url.params["filter_entity_id"]
             return httpx.Response(200, json=[self.history])
+        if p.startswith("/api/config/automation/config/"):
+            aid = p.rsplit("/", 1)[1]
+            if req.method == "GET":
+                cfg = self.automations.get(aid)
+                return (httpx.Response(200, json=cfg) if cfg else
+                        httpx.Response(404, json={"message": "Resource not found"}))
+            if req.method == "DELETE":
+                self.automations.pop(aid, None)
+                self.states.pop(f"automation.{aid}", None)
+                return httpx.Response(200, json={"result": "ok"})
+            cfg = json.loads(req.content)
+            if not cfg.get("triggers"):
+                return httpx.Response(400, json={"message": "Message malformed: triggers"})
+            self.automations[aid] = cfg
+            self.states[f"automation.{aid}"] = st(f"automation.{aid}", "on", id=aid,
+                                                  friendly_name=cfg["alias"])
+            return httpx.Response(200, json={"result": "ok"})
         return httpx.Response(404)
 
 
@@ -109,7 +132,7 @@ async def test_connect_checks_token_and_stores_it(ha):
         await ha.connect(URL, "w" * 40)
     assert not ha.connected and await ha.secrets.get(TOKEN_SECRET) is None
     s = await ha.connect(URL + "/", TOKEN)
-    assert s["connected"] and s["location_name"] == "Дом" and s["entities"] == 7
+    assert s["connected"] and s["location_name"] == "Дом" and s["entities"] == 8
     assert "token" not in json.dumps(s).lower().replace("verify_tls", "")
     again = HomeAssistant(ha.sessions, ha.secrets, tz=ha.tz, transport=ha.transport)
     await again.load()
@@ -215,3 +238,91 @@ async def test_not_connected_message(ha):
     r = await t["ha.devices"].invoke({}, CTX)
     assert r.is_error and "не подключён" in r.content
 
+
+
+GOOD = {"alias": "Свет в спальне вечером",
+        "triggers": [{"trigger": "state", "entity_id": "sensor.room_temp"}],
+        "conditions": [{"condition": "sun", "after": "sunset"}],
+        "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.bedroom"},
+                     "data": {"brightness_pct": 30}}, {"delay": "00:03:00"},
+                    {"action": "light.turn_off", "target": {"entity_id": ["light.bedroom"]}}]}
+
+
+def test_check_automation():
+    states = list(FakeHA().states.values())
+    cfg, names, warnings = check_automation(GOOD, states)
+    assert names == ["sensor.room_temp — Температура спальня", "light.bedroom — Спальня люстра"]
+    assert warnings == [] and "id" not in cfg
+    legacy = {"alias": "x", "trigger": {"platform": "time", "at": "07:00"},
+              "action": [{"service": "lock.unlock", "entity_id": "lock.front"}]}
+    cfg, _, warnings = check_automation(legacy, states)
+    assert cfg["triggers"] == [{"platform": "time", "at": "07:00"}] and "actions" in cfg
+    assert warnings and "lock.unlock будет выполняться само" in warnings[0]
+    for bad, why in [
+        ({**GOOD, "actions": [{"action": "light.turn_on",
+                               "target": {"entity_id": "light.ghost"}}]}, "light.ghost"),
+        ({**GOOD, "actions": [{"action": "shell_command.wipe"}]}, "недоступны"),
+        ({**GOOD, "actions": [{"action": "rest_command.leak"}]}, "недоступны"),
+        ({**GOOD, "actions": [{"action": "{{ 'lock' }}.unlock"}]}, "шаблоном"),
+        ({**GOOD, "triggers": []}, "триггер"),
+        ({k: v for k, v in GOOD.items() if k != "alias"}, "alias"),
+        ({**GOOD, "mode": "forever"}, "mode"),
+        ({**GOOD, "hacked": 1}, "лишние"),
+    ]:
+        with pytest.raises(ValueError, match=why):
+            check_automation(bad, states)
+
+
+async def test_automation_tools_create_edit_delete_only_own(ha):
+    await ha.connect(URL, TOKEN)
+    t = by_id(home_tools.tools(ha))
+    save, delete = t["ha.automation_save"], t["ha.automation_delete"]
+    about = await save.precheck({"config": GOOD})
+    assert about.startswith("🤖 Создать автоматизацию «🤖 Свет в спальне вечером»")
+    assert "description: 🤖 Создано ассистентом CoreAssistant" in about
+    assert "• light.bedroom — Спальня люстра" in about and "brightness_pct: 30" in about
+    r = await save.invoke({"config": GOOD}, CTX)
+    assert not r.is_error and "создана: automation.ca_" in r.content, r.content
+    [aid] = [a for a in ha.fake.automations if a.startswith("ca_")]
+    assert ha.fake.automations[aid]["id"] == aid
+    saved = ha.fake.automations[aid]
+    assert saved["alias"] == "🤖 Свет в спальне вечером" and list(saved)[:3] == [
+        "id", "alias", "description"]
+    assert saved["description"].startswith("🤖 Создано ассистентом CoreAssistant ")
+    assert ha.fake.automations[aid]["actions"][0]["data"] == {"brightness_pct": 30}
+
+    r = await t["ha.automations"].invoke({}, CTX)
+    assert f"id: {aid} (🤖 моя)" in r.content and "id: 1700000000001 |" not in r.content
+    assert "id: 1700000000001" in r.content
+    r = await t["ha.automations"].invoke({"automation_id": "1700000000001"}, CTX)
+    assert "создана пользователем" in r.content and "alias: Моя ночь" in r.content
+
+    edited = {**GOOD, "alias": "Свет в спальне попозже"}
+    assert (await save.precheck({"automation_id": aid, "config": edited})).startswith(
+        "🤖 Изменить автоматизацию")
+    r = await save.invoke({"automation_id": aid, "config": edited}, CTX)
+    assert "изменена" in r.content and ha.fake.automations[aid]["alias"].endswith("попозже")
+    desc = ha.fake.automations[aid]["description"].splitlines()
+    assert ha.fake.automations[aid]["alias"] == "🤖 Свет в спальне попозже"
+    assert desc[0] == saved["description"] and desc[1].startswith("🤖 Изменено ассистентом")
+
+    # someone else's automation: refused already at precheck (the user isn't asked)
+    for tool, args in ((save, {"automation_id": "1700000000001", "config": GOOD}),
+                       (delete, {"automation_id": "1700000000001"})):
+        with pytest.raises(ValueError, match="только свои"):
+            await tool.precheck(args)
+        r = await tool.invoke(args, CTX)
+        assert r.is_error and "только свои" in r.content
+    assert ha.fake.automations["1700000000001"]["alias"] == "Моя ночь"
+    with pytest.raises(ValueError, match="light.ghost"):
+        await save.precheck({"config": {**GOOD, "actions": [
+            {"action": "light.turn_on", "target": {"entity_id": "light.ghost"}}]}})
+
+    assert "Удалить автоматизацию «🤖 Свет в спальне попозже»" in await delete.precheck(
+        {"automation_id": aid})
+    r = await delete.invoke({"automation_id": aid}, CTX)
+    assert not r.is_error and aid not in ha.fake.automations
+    pol = Policy()
+    for tid in ("ha.automation_save", "ha.automation_delete"):
+        assert pol.evaluate("secretary", t[tid].spec,
+                            tainted=False).decision == Decision.NEEDS_APPROVAL

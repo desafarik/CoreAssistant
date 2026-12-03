@@ -43,6 +43,11 @@ class Transcript:
     took_s: float
 
 
+def _voice_name(folder: Path) -> str:
+    parts = folder.name.split("-")  # vits-piper-ru_RU-dmitri-medium
+    return parts[3] if len(parts) >= 5 else folder.name
+
+
 def _find(root: Path, pattern: str) -> Path | None:
     hits = sorted(p for p in root.glob(pattern) if p.is_dir()) if root.is_dir() else []
     return hits[-1] if hits else None
@@ -87,12 +92,38 @@ class VoiceEngine:
         return {"available": not problems, "problems": problems,
                 "stt": self.asr_dir.name if self.asr_dir else None,
                 "tts": self.tts_dir.name if self.tts_dir else None,
+                "voice": _voice_name(self.tts_dir) if self.tts_dir else None,
+                "voices": self.voices(), "speed": self.speed,
                 "loaded": {"stt": self._asr is not None, "tts": self._tts is not None}}
 
     def _require(self) -> None:
         problems = self.problems()
         if problems:
             raise VoiceUnavailable("; ".join(problems))
+
+    # ---------- voice choice ----------
+
+    def voices(self) -> list[str]:
+        """Installed Piper voices: folder vits-piper-<lang>-<name>-<quality> → <name>."""
+        if not self.dir.is_dir():
+            return []
+        return sorted(_voice_name(p) for p in self.dir.glob("vits-piper-*")
+                      if p.is_dir() and any(p.glob("*.onnx")))
+
+    def set_voice(self, name: str | None = None, speed: float | None = None) -> None:
+        """Switch the synthesis voice and/or tempo; the new voice loads on the next phrase."""
+        if speed is not None:
+            if not 0.5 <= speed <= 2.0:
+                raise ValueError("скорость — от 0.5 до 2")
+            self.speed = speed
+        if name:
+            hits = [p for p in self.dir.glob("vits-piper-*") if _voice_name(p) == name]
+            if not hits:
+                raise ValueError(f"голос «{name}» не установлен")
+            with self._tts_lock:
+                if self.tts_dir != hits[0]:
+                    self.tts_dir = hits[0]
+                    self._tts = None
 
     # ---------- models ----------
 
@@ -195,7 +226,20 @@ class VoiceEngine:
         return self._ffmpeg(["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", "pipe:0",
                              "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1"], pcm)
 
+    def _warm(self) -> dict:
+        """Load both models now (dialogue mode: the first phrase must not wait ~seconds)."""
+        self._require()
+        t = time.monotonic()
+        with self._asr_lock:
+            self._recognizer()
+        with self._tts_lock:
+            self._synth()
+        return {"took_s": round(time.monotonic() - t, 2)}
+
     # ---------- async API ----------
+
+    async def warm(self) -> dict:
+        return await asyncio.to_thread(self._warm)
 
     async def transcribe(self, data: bytes) -> Transcript:
         return await asyncio.to_thread(self._transcribe, data)

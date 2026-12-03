@@ -17,6 +17,7 @@ dependencies = [
     # Built-in tools
     "beautifulsoup4>=4.12",
     "pypdf>=5.0",
+    "pyyaml>=6.0,<7",  # Home Assistant automations are shown to the user as YAML
     # Database (used from stage 1)
     "sqlalchemy[asyncio]>=2.0.36",
     "asyncpg>=0.30",

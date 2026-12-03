@@ -355,7 +355,7 @@ body:not(.is-admin) .admin-only { display: none !important; }
 .claims .quote { font-size: 0.85em; color: var(--muted); margin-top: 2px; }
 details.card > summary { cursor: pointer; font-weight: 600; }
 
-.composer #attach, .composer #mic, .composer #autospeak { align-self: center; flex-shrink: 0;
+.composer #attach, .composer #mic, .composer #dialog, .composer #wake, .composer #autospeak { align-self: center; flex-shrink: 0;
   font-size: 18px; padding: 4px 8px; }
 .composer #autospeak { font-size: 15px; padding: 4px 4px; opacity: .75; }
 .composer #mic.recording { background: #e5484d; color: #fff; border-radius: 50%;
@@ -395,3 +395,12 @@ details.card > summary { cursor: pointer; font-weight: 600; }
 a.file-link { text-decoration: none; border-bottom: 1px dashed currentColor; }
 img.file-img { display: block; max-width: 100%; max-height: 480px; margin: 8px 0; border-radius: 8px;
   background: #fff; border: 1px solid var(--border); cursor: pointer; min-height: 40px; }
+.pre-wrap { white-space: pre-wrap; }
+.composer #dialog.on { background: #1a7f37; color: #fff; border-radius: 50%; }
+.dialog-state { align-self: center; flex-shrink: 0; font-size: 12px; padding: 2px 8px; border-radius: 10px;
+  background: var(--border); white-space: nowrap; }
+.dialog-state.hear { background: #e5484d; color: #fff; }
+.dialog-state.speak { background: #1a7f37; color: #fff; }
+@media (max-width: 640px) { .dialog-state { display: none; } }
+.composer #wake { opacity: .45; }
+.composer #wake.on { opacity: 1; }

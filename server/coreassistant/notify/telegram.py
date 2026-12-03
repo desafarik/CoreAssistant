@@ -1,6 +1,8 @@
 """Telegram bot: notifications, approvals with buttons, quick chat, voice messages,
 documents both ways (files sent to the bot land in uploads/, files the assistant made
-are sent back as documents), /stop.
+are sent back as documents), a keyboard of buttons under the input field (Telegram's
+reply keyboard, the «squares» icon) and the same actions as commands in the «Menu»; they
+are answered by code, not by the model — today, home, tasks, approvals, new chat, stop.
 
 Long polling (getUpdates) — the server never needs a public address. Only the linked
 chat is served: linking is done with a one-time code shown in the panel
@@ -12,6 +14,8 @@ import contextlib
 import logging
 import secrets
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -28,6 +32,16 @@ MAX_TEXT = 4000
 MAX_VOICE_BYTES = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_SEND_BYTES = 50 * 1024 * 1024  # Bot API sendDocument limit
 UPLOADS = "uploads"
+KEYBOARD_VERSION = 1  # bump when the buttons change: the linked chat gets the new set
+
+Reply = str | tuple[str, list[dict] | None]
+
+
+@dataclass(slots=True)
+class Command:
+    description: str  # shown in Telegram's menu
+    handler: Callable[[], Awaitable[Reply | list[Reply]]]
+    button: str | None = None  # label on the keyboard under the input field
 
 
 class TelegramBot:
@@ -52,6 +66,16 @@ class TelegramBot:
         self.workspace = None  # Path: received documents are saved under uploads/
         self._task: asyncio.Task | None = None
         self._offset = 0
+        # menu: name -> Command (order = order in the menu); buttons: "cmd:<name>" -> handler
+        self.commands: dict[str, Command] = {
+            "inbox": Command("✋ Ждут подтверждения", self._inbox, "✋ Подтверждения"),
+            "new": Command("🆕 Новый разговор (забыть контекст)", self._new_chat,
+                           "🆕 Новый разговор"),
+            "stop": Command("⛔ Стоп-кран: остановить все действия", self._stop),
+            "help": Command("❓ Что умеет бот", self._help, "❓ Помощь"),
+        }
+        self.buttons: dict[str, Callable[[], Awaitable[str]]] = {"stop_yes": self._stop}
+        self._menu_for: int | None = None  # chat the menu was last published to
 
     # ---------- configuration ----------
 
@@ -159,6 +183,99 @@ class TelegramBot:
         await self.send_text(text, buttons)
         return {"ok": True}
 
+    # ---------- menu ----------
+
+    def add_command(self, name: str, command: Command, *, before: str | None = "inbox") -> None:
+        """Register a command; it goes before ``before`` in the menu (end if missing)."""
+        items = [(k, v) for k, v in self.commands.items() if k != name]
+        at = next((i for i, (k, _) in enumerate(items) if k == before), len(items))
+        items.insert(at, (name, command))
+        self.commands = dict(items)
+
+    async def publish_menu(self) -> None:
+        """Telegram's «Menu» button: full list for the linked chat, only /start for others."""
+        await self.call("setMyCommands", commands=[
+            {"command": "start", "description": "Подключить бота кодом из панели"}])
+        chat_id = self.link.get("chat_id")
+        if chat_id:
+            await self.call("setMyCommands", scope={"type": "chat", "chat_id": chat_id},
+                            commands=[{"command": k, "description": c.description[:256]}
+                                      for k, c in self.commands.items()])
+            await self.call("setChatMenuButton", chat_id=chat_id,
+                            menu_button={"type": "commands"})
+        self._menu_for = chat_id
+
+    def keyboard(self) -> dict:
+        """Buttons under the input field, two per row; ⛔ last (it asks before stopping)."""
+        labels = [c.button for c in self.commands.values() if c.button] + ["⛔ Стоп"]
+        rows = [labels[i:i + 2] for i in range(0, len(labels), 2)]
+        return {"keyboard": [[{"text": t} for t in row] for row in rows],
+                "resize_keyboard": True, "is_persistent": True,
+                "input_field_placeholder": "Напишите или нажмите кнопку"}
+
+    async def show_keyboard(self, text: str = "Кнопки — под полем ввода (если скрыты — значок "
+                                               "с квадратиками в поле ввода).") -> None:
+        await self.call("sendMessage", chat_id=self.link["chat_id"], text=text,
+                        reply_markup=self.keyboard())
+        if self.link.get("keyboard") != KEYBOARD_VERSION:
+            self.link["keyboard"] = KEYBOARD_VERSION
+            await self._save_link()
+
+    def _button_command(self, text: str) -> str | None:
+        if text == "⛔ Стоп":
+            return "stop_ask"
+        return next((k for k, c in self.commands.items() if c.button == text), None)
+
+    async def _stop_ask(self) -> Reply:
+        return ("Включить стоп-кран? Все текущие действия ассистента остановятся, снять — в "
+                "панели (Система).", [{"text": "⛔ Да, остановить", "data": "cmd:stop_yes"}])
+
+    async def _run_command(self, name: str) -> None:
+        try:
+            out = await (self._stop_ask() if name == "stop_ask" else
+                         self.commands[name].handler())
+        except Exception as e:  # noqa: BLE001 — the user should see why
+            log.exception("telegram command /%s failed", name)
+            out = f"Не получилось: {str(e)[:300]}"
+        for item in out if isinstance(out, list) else [out]:
+            text, buttons = item if isinstance(item, tuple) else (item, None)
+            await self.send_text(text, buttons)
+
+    async def _help(self) -> str:
+        lines = ["Пишите или говорите голосом — отвечу как в панели. Можно прислать файл или "
+                 "фото. Команды (кнопка «Меню» слева от поля ввода):"]
+        lines += [f"/{k} — {c.description}" for k, c in self.commands.items()]
+        return "\n".join(lines)
+
+    async def _stop(self) -> str:
+        if self.on_stop:
+            await self.on_stop()
+        return "⛔ Стоп-кран включён: все ходы остановлены. Снять — в панели, раздел «Система»."
+
+    async def _new_chat(self) -> str:
+        async with self.sessions.begin() as s:
+            chat = Chat(title=f"Telegram {datetime.now(UTC):%d.%m %H:%M}")
+            s.add(chat)
+        self.link["panel_chat_id"] = str(chat.id)
+        await self._save_link()
+        return ("🆕 Начали новый разговор: прежний остался в панели, сюда он больше не "
+                "подмешивается.")
+
+    async def _inbox(self) -> list[Reply]:
+        if not self.approvals:
+            return ["Подтверждения недоступны."]
+        rows = await self.approvals.list("pending", limit=10)
+        if not rows:
+            return ["✋ Ничего не ждёт вашего решения."]
+        out: list[Reply] = []
+        for row in rows:
+            reason = (row.reason or "").split("\n\n", 1)
+            body = reason[1] if len(reason) > 1 else reason[0]
+            out.append((f"✋ {row.tool_id}\n{body}"[:3000],
+                        [{"text": "✅ Разрешить", "data": f"ap:{row.id}:y"},
+                         {"text": "❌ Отклонить", "data": f"ap:{row.id}:n"}]))
+        return out
+
     # ---------- polling ----------
 
     async def start(self) -> None:
@@ -177,6 +294,12 @@ class TelegramBot:
         if not self.bot_info:
             with contextlib.suppress(Exception):
                 self.bot_info = await self.call("getMe")
+        with contextlib.suppress(Exception):
+            await self.publish_menu()
+        if self.link.get("chat_id") and self.link.get("keyboard") != KEYBOARD_VERSION:
+            with contextlib.suppress(Exception):
+                await self.show_keyboard("Появились кнопки быстрых действий — они под полем "
+                                         "ввода.")
         while True:
             try:
                 started = asyncio.get_running_loop().time()
@@ -216,13 +339,17 @@ class TelegramBot:
             return await self._start(chat_id, msg, text)
         if chat_id != self.link.get("chat_id"):
             return  # strangers are ignored entirely
-        if text in ("/stop", "/стоп"):
-            if self.on_stop:
-                await self.on_stop()
-            return await self.send_text("⛔ Стоп-кран включён: все ходы остановлены. Снять — в "
-                                        "панели, раздел «Система».")
-        if text == "/help":
-            return await self.send_text("Пишите — отвечу как в панели. /stop — стоп-кран.")
+        if text == "/стоп":
+            text = "/stop"
+        if text.startswith("/"):
+            name = text[1:].split()[0].split("@")[0].lower() if len(text) > 1 else ""
+            if name in ("menu", "keyboard"):
+                return await self.show_keyboard()
+            if name in self.commands:
+                return await self._run_command(name)
+        name = self._button_command(text)
+        if name:
+            return await self._run_command(name)
         await self._chat(text)
 
     async def _start(self, chat_id: int, msg: dict, text: str) -> None:
@@ -230,6 +357,8 @@ class TelegramBot:
         code = parts[1] if len(parts) > 1 else ""
         ok = self.code and code == self.code[0] and datetime.now(UTC) < self.code[1]
         if not ok:
+            if chat_id == self.link.get("chat_id"):  # already linked: just bring the buttons
+                return await self.show_keyboard()
             if chat_id != self.link.get("chat_id"):
                 await self.call("sendMessage", chat_id=chat_id,
                                 text="Чтобы подключить бота, возьмите код в панели CoreAssistant "
@@ -240,10 +369,13 @@ class TelegramBot:
         self.link = {"chat_id": chat_id, "username": user.get("username") or user.get("first_name"),
                      "linked_at": datetime.now(UTC).isoformat()}
         await self._save_link()
+        with contextlib.suppress(Exception):
+            await self.publish_menu()
         if self.audit:
             await self.audit.write("telegram", "telegram", target=str(chat_id), status="linked")
-        await self.send_text("✅ Подключено. Сюда будут приходить напоминания и запросы на "
-                             "подтверждение. Можно писать ассистенту прямо здесь.")
+        await self.show_keyboard("✅ Подключено. Сюда будут приходить напоминания и запросы "
+                                 "на подтверждение. Можно писать ассистенту прямо здесь, а "
+                                 "быстрые действия — кнопками под полем ввода.")
 
     async def _callback(self, cq: dict) -> None:
         data = cq.get("data") or ""
@@ -251,7 +383,14 @@ class TelegramBot:
         if chat_id != self.link.get("chat_id"):
             return
         answer = "Неизвестная кнопка"
-        if data.startswith("ap:") and self.approvals:
+        if data.startswith("cmd:") and data[4:] in self.buttons:
+            try:
+                answer = await self.buttons[data[4:]]()
+            except Exception as e:  # noqa: BLE001
+                answer = f"Не получилось: {str(e)[:150]}"
+            if self.audit:
+                await self.audit.write("telegram", "button", target=data[4:])
+        elif data.startswith("ap:") and self.approvals:
             _, aid, decision = data.split(":")
             try:
                 row = await self.approvals.decide(uuid.UUID(aid), approve=decision == "y",

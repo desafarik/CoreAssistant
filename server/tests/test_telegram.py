@@ -235,3 +235,122 @@ async def test_spoken_reply_after_run(bot):
     assert [m for m, _ in bot.api.calls].count("sendVoice") == 1
     async with bot.sessions() as s:
         assert await s.get(Chat, uuid.UUID(bot.link["panel_chat_id"]))
+
+
+async def test_menu_commands_and_buttons(bot):
+    from coreassistant.api import telegram_menu
+
+    class Digest:
+        async def build(self):
+            return "Дайджест на 03.12: задач сегодня 1", "Сегодня:\n• Позвонить"
+
+    class Tasks:
+        async def list_items(self, status, limit):
+            class T:
+                title, due_at = "Купить хлеб", None
+            return [T()]
+
+    class Home:
+        connected = True
+        calls = []
+
+        async def summary(self):
+            lights = [] if self.calls else ["light.kitchen", "light.hall"]
+            return "🏠 Дом\n• Кухня: 21.8 °C", lights
+
+        async def call(self, domain, service, ids):
+            self.calls.append((f"{domain}.{service}", ids))
+
+    home = Home()
+    telegram_menu.install(bot, digest=Digest(), tasks=Tasks(), home=home, tz=lambda: "UTC")
+    assert list(bot.commands) == ["today", "home", "tasks", "inbox", "new", "stop", "help"]
+    await bot.set_token(TOKEN)
+    bot.link = {"chat_id": 42}
+    await bot.publish_menu()
+    menus = [p for m, p in bot.api.calls if m == "setMyCommands"]
+    assert menus[-2]["commands"] == [{"command": "start",
+                                      "description": "Подключить бота кодом из панели"}]
+    assert menus[-1]["scope"] == {"type": "chat", "chat_id": 42}
+    assert [c["command"] for c in menus[-1]["commands"]][:3] == ["today", "home", "tasks"]
+
+    await bot.handle(msg(42, "/today"))
+    assert bot.api.sent()[-1]["text"].startswith("☀ Дайджест на 03.12")
+    await bot.handle(msg(42, "/tasks@ca_test_bot"))
+    assert "• Купить хлеб" in bot.api.sent()[-1]["text"]
+    await bot.handle(msg(42, "/home"))
+    last = bot.api.sent()[-1]
+    assert "Кухня: 21.8 °C" in last["text"]
+    [[off, refresh]] = last["reply_markup"]["inline_keyboard"]
+    assert off["callback_data"] == "cmd:lights_off" and "(2)" in off["text"]
+    await bot.handle({"callback_query": {"id": "c", "data": "cmd:lights_off",
+                                         "message": {"message_id": 1, "chat": {"id": 42}}}})
+    assert home.calls == [("light.turn_off", ["light.kitchen", "light.hall"])]
+    answers = [p["text"] for m, p in bot.api.calls if m == "answerCallbackQuery"]
+    assert answers[-1] == "Выключено: 2"
+    # a stranger's button press does nothing
+    await bot.handle({"callback_query": {"id": "c", "data": "cmd:lights_off",
+                                         "message": {"message_id": 1, "chat": {"id": 7}}}})
+    assert len(home.calls) == 1
+
+    await bot.handle(msg(42, "/help"))
+    assert "/home — 🏠" in bot.api.sent()[-1]["text"]
+    await bot.handle(msg(42, "/new"))
+    first = bot.link["panel_chat_id"]
+    await bot.handle(msg(42, "/new"))
+    assert bot.link["panel_chat_id"] != first and "Начали новый" in bot.api.sent()[-1]["text"]
+
+    class Pending:
+        async def list(self, status, limit):
+            class R:
+                id, tool_id = uuid.uuid4(), "ha.automation_save"
+                reason = "уровень риска L3\n\n🤖 Создать автоматизацию «🤖 Свет»"
+            return [R()]
+    bot.approvals = Pending()
+    await bot.handle(msg(42, "/inbox"))
+    last = bot.api.sent()[-1]
+    assert "🤖 Создать автоматизацию" in last["text"] and "L3" not in last["text"]
+    assert last["reply_markup"]["inline_keyboard"][0][0]["callback_data"].endswith(":y")
+
+
+async def test_reply_keyboard_buttons(bot):
+    from coreassistant.api import telegram_menu
+
+    class Home:
+        connected = True
+
+        async def summary(self):
+            return "🏠 Дом", []
+
+    class Digest:
+        async def build(self):
+            return "Дайджест", ""
+
+    telegram_menu.install(bot, digest=Digest(), tasks=None, home=Home(), tz=lambda: "UTC")
+    await bot.set_token(TOKEN)
+    bot.link = {"chat_id": 42}
+    kb = bot.keyboard()
+    labels = [b["text"] for row in kb["keyboard"] for b in row]
+    assert labels == ["☀ Сегодня", "🏠 Дом", "📋 Задачи", "✋ Подтверждения",
+                      "🆕 Новый разговор", "❓ Помощь", "⛔ Стоп"]
+    assert all(len(row) <= 2 for row in kb["keyboard"]) and kb["is_persistent"]
+
+    await bot.handle(msg(42, "/start"))  # already linked: brings the keyboard back
+    assert bot.api.sent()[-1]["reply_markup"]["keyboard"] == kb["keyboard"]
+    assert bot.link["keyboard"] == 1
+
+    await bot.handle(msg(42, "🏠 Дом"))  # a button press arrives as plain text
+    assert bot.api.sent()[-1]["text"] == "🏠 Дом"
+    await bot.handle(msg(42, "☀ Сегодня"))
+    assert bot.api.sent()[-1]["text"] == "☀ Дайджест"
+
+    stopped = []
+
+    async def on_stop():
+        stopped.append(True)
+    bot.on_stop = on_stop
+    await bot.handle(msg(42, "⛔ Стоп"))  # asks first: a mistap must not stop everything
+    assert not stopped
+    [[yes]] = bot.api.sent()[-1]["reply_markup"]["inline_keyboard"]
+    await bot.handle({"callback_query": {"id": "c", "data": yes["callback_data"],
+                                         "message": {"message_id": 1, "chat": {"id": 42}}}})
+    assert stopped == [True]

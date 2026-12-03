@@ -273,6 +273,16 @@ class AgentRuntime:
         if preapproved is not None and verdict_status != "denied":
             decision, approval_id = preapproved  # decided by the user before a restart
         elif verdict_status == "needs_approval" and self.approvals is not None:
+            # Don't ask the user about a call that cannot succeed; give them a readable
+            # description of what they approve (tools with a precheck).
+            error, about = await self.hub.precheck(fn_name, args)
+            if error:
+                await self.store.finish_step(step_id, "failed", {"result": error})
+                await emitter.emit("tool_call", {**base, "status": "failed", "result": error})
+                state.tool_log.append({"tool": tool_id, "status": "failed"})
+                return error + " (пользователя не спрашивали: исправь и вызови снова)"
+            if about:
+                reason = f"{reason}\n\n{about}"
             decision, approval_id = await self._ask_approval(req, emitter, state, call, spec,
                                                              args, reason, base)
         if decision is not None:

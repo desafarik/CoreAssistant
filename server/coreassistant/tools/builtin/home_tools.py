@@ -11,13 +11,18 @@ from zoneinfo import ZoneInfo
 
 from coreassistant.integrations.homeassistant import (
     FORBIDDEN_DOMAINS,
+    OWN_PREFIX,
+    ROBOT,
     SAFE_DATA_KEYS,
     STATE_RU,
     HAError,
     HANotConnected,
     HomeAssistant,
     _clean,
+    automation_yaml,
+    check_automation,
     is_text_like,
+    mark_own,
 )
 from coreassistant.tools.spec import FunctionTool, Risk, ToolContext, ToolResult, ToolSpec
 
@@ -134,7 +139,131 @@ def tools(ha: HomeAssistant) -> list[FunctionTool]:
             return ToolResult(f"Выполнено {domain}.{service}. " + changed_lines(changed, ids))
         return await guarded(run)
 
+    # ---------- automations in Home Assistant itself ----------
+
+    async def automations(args: dict, ctx: ToolContext) -> ToolResult:
+        async def run():
+            aid = args.get("automation_id")
+            if aid:
+                cfg = await ha.automation_config(aid)
+                own = f"{ROBOT} создана ассистентом" if aid.startswith(OWN_PREFIX) else (
+                    "создана пользователем — менять её ассистент не может")
+                return ToolResult(f"Автоматизация {aid} ({own}):\n{automation_yaml(cfg)}")
+            items = await ha.automations()
+            if not items:
+                return ToolResult("Автоматизаций в Home Assistant нет.")
+            lines = []
+            for st in items:
+                a = st.get("attributes") or {}
+                aid = a.get("id") or "—"
+                last = _when(a.get("last_triggered"), zone()) if a.get("last_triggered") else (
+                    "не срабатывала")
+                lines.append(" | ".join([
+                    st["entity_id"], _clean(a.get("friendly_name") or st["entity_id"]),
+                    STATE_RU.get(st.get("state"), st.get("state", "")),
+                    f"последний запуск: {last}", f"id: {aid}"
+                    + (f" ({ROBOT} моя)" if str(aid).startswith(OWN_PREFIX) else "")]))
+            return ToolResult("Автоматизации (entity | название | вкл/выкл | запуск | id):\n"
+                              + "\n".join(lines))
+        return await guarded(run)
+
+    def own_id(aid: str | None) -> str:
+        if aid and not aid.startswith(OWN_PREFIX):
+            raise ValueError("это автоматизация пользователя — ассистент меняет и удаляет "
+                             "только свои (id начинается с ca_). Предложи создать новую или "
+                             "скажи, что поменять её можно в Home Assistant")
+        return aid or ""
+
+    async def prepare(args: dict):
+        """Checked config, marked as the assistant's (🤖). Same for the card and the save."""
+        aid = own_id(args.get("automation_id"))
+        cfg, names, warnings = check_automation(args.get("config") or {},
+                                                await ha.states(fresh=True))
+        old = await ha.automation_config(aid) if aid else None  # editing: it must exist
+        return aid, mark_own(cfg, datetime.now(zone()), old), names, warnings
+
+    async def describe_save(args: dict) -> str:
+        try:
+            aid, cfg, names, warnings = await prepare(args)
+        except HAError as e:
+            raise ValueError(str(e)) from e
+        head = (f"{ROBOT} Изменить автоматизацию «{cfg['alias']}» в Home Assistant" if aid else
+                f"{ROBOT} Создать автоматизацию «{cfg['alias']}» в Home Assistant")
+        parts = [head + " — дальше она будет работать сама, без ассистента."]
+        parts += warnings
+        if names:
+            parts.append("Устройства:\n" + "\n".join(f"• {n}" for n in names))
+        parts.append(automation_yaml(cfg))
+        return "\n\n".join(parts)
+
+    async def save(args: dict, ctx: ToolContext) -> ToolResult:
+        async def run():
+            aid, cfg, _, warnings = await prepare(args)
+            new = not aid
+            aid = aid or ha.new_automation_id()
+            st = await ha.save_automation(aid, cfg)
+            verb = "создана" if new else "изменена"
+            if st is None:
+                return ToolResult(f"Автоматизация «{cfg['alias']}» {verb} (id {aid}), но Home "
+                                  "Assistant ещё не показал её — проверь через ha__automations "
+                                  "через минуту.")
+            state = STATE_RU.get(st.get("state"), st.get("state"))
+            return ToolResult(f"{ROBOT} Автоматизация «{cfg['alias']}» {verb}: {st['entity_id']} "
+                              f"(id {aid}), сейчас {state}. Её видно в Home Assistant: "
+                              "Настройки → Автоматизации." + ("\n" + "\n".join(warnings)
+                                                               if warnings else ""))
+        return await guarded(run)
+
+    async def describe_delete(args: dict) -> str:
+        aid = own_id(args["automation_id"])
+        try:
+            cfg = await ha.automation_config(aid)
+        except HAError as e:
+            raise ValueError(str(e)) from e
+        return f"{ROBOT} Удалить автоматизацию «{cfg.get('alias', aid)}» из Home Assistant.\n\n" + (
+            automation_yaml(cfg))
+
+    async def delete(args: dict, ctx: ToolContext) -> ToolResult:
+        async def run():
+            aid = own_id(args["automation_id"])
+            cfg = await ha.automation_config(aid)
+            await ha.delete_automation(aid)
+            return ToolResult(f"{ROBOT} Автоматизация «{cfg.get('alias', aid)}» удалена.")
+        return await guarded(run)
+
     service_prop = {"type": "string", "pattern": r"^[a-z_0-9]+\.[a-z_0-9]+$"}
+    aid_prop = {"type": "string", "pattern": r"^[A-Za-z0-9_\-]{1,64}$"}
+    automation_tools = [
+        FunctionTool(ToolSpec(
+            id="ha.automations", title="Дом: автоматизации", risk=Risk.READ,
+            description="Список автоматизаций Home Assistant (вкл/выкл, последний запуск, id). "
+                        "С automation_id — её полный текст (YAML).",
+            input_schema={"type": "object", "properties": {"automation_id": aid_prop}}),
+            automations),
+        FunctionTool(ToolSpec(
+            id="ha.automation_save", title="Дом: создать автоматизацию", risk=Risk.CONFIRM,
+            timeout_s=45,
+            description="Создать (без automation_id) или изменить свою (automation_id из "
+                        "ha__automations, начинается с ca_) автоматизацию в самом Home "
+                        "Assistant — она будет работать сама. Пользователь подтвердит. config "
+                        "— в формате Home Assistant: {alias, description, triggers: [{trigger: "
+                        "state, entity_id, to, for}], conditions: [...], actions: [{action: "
+                        "light.turn_on, target: {entity_id: ...}, data: {...}}], mode}. Все id "
+                        "устройств — только из ha__devices. Пример времени: {trigger: time, at: "
+                        "\"07:00:00\"}; после заката: {condition: sun, after: sunset}; задержка: "
+                        "{delay: \"00:03:00\"}.",
+            input_schema={"type": "object", "required": ["config"], "properties": {
+                "automation_id": aid_prop,
+                "config": {"type": "object", "required": ["alias"]}}}), save,
+            precheck=describe_save),
+        FunctionTool(ToolSpec(
+            id="ha.automation_delete", title="Дом: удалить автоматизацию", risk=Risk.CONFIRM,
+            description="Удалить свою автоматизацию (id начинается с ca_) из Home Assistant. "
+                        "Пользователь подтвердит. Выключить, не удаляя: ha__action "
+                        "automation.turn_off.",
+            input_schema={"type": "object", "required": ["automation_id"], "properties": {
+                "automation_id": aid_prop}}), delete, precheck=describe_delete),
+    ]
     return [
         FunctionTool(ToolSpec(
             id="ha.devices", title="Дом: устройства", risk=Risk.READ,
@@ -190,6 +319,7 @@ def tools(ha: HomeAssistant) -> list[FunctionTool]:
                 "service": {**service_prop, "description": "домен.служба: lock.unlock"},
                 "entity_ids": {**_IDS, "minItems": 0},
                 "data": {"type": "object", "maxProperties": 20}}}), action),
+        *automation_tools,
     ]
 
 

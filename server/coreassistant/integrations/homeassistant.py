@@ -15,8 +15,10 @@
 """
 
 import asyncio
+import json
 import logging
 import re
+import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote, urlsplit
@@ -69,8 +71,125 @@ SAFE_DATA_KEYS = {
 FORBIDDEN_DOMAINS = {
     "homeassistant", "hassio", "backup", "recorder", "system_log", "logger", "shell_command",
     "python_script", "pyscript", "frontend", "lovelace", "cloud", "auth", "person",
-    "zone", "update", "ffmpeg", "hacs",
+    "zone", "update", "ffmpeg", "hacs", "rest_command",
 }
+# Automations the assistant creates get this id prefix; only those may it change/delete.
+OWN_PREFIX = "ca_"
+AUTOMATION_MODES = {"single", "restart", "queued", "parallel"}
+MAX_AUTOMATION_JSON = 20_000
+# Inside an automation these run on their own later, with nobody to ask: say so loudly.
+UNATTENDED_DOMAINS = {"lock", "alarm_control_panel", "script", "automation", "button",
+                      "notify", "siren", "valve"}
+_SERVICE = re.compile(r"^[a-z_0-9]+\.[a-z_0-9]+$")
+_ENTITY = re.compile(r"^[a-z_0-9]+\.[a-z_0-9]+$")
+
+
+ROBOT = "🤖"
+
+
+def mark_own(cfg: dict, now: datetime, old: dict | None = None) -> dict:
+    """Make the assistant's automations obvious in Home Assistant: 🤖 in the name and
+    who/when created or changed it at the top of the description."""
+    alias = str(cfg["alias"]).strip().lstrip(ROBOT).strip()
+    mine = [ln for ln in str(cfg.get("description") or "").splitlines()
+            if ln.strip() and not ln.startswith(ROBOT)]
+    created = next((ln for ln in str((old or {}).get("description") or "").splitlines()
+                    if ln.startswith(f"{ROBOT} Создано")), None)
+    marks = [created or f"{ROBOT} Создано ассистентом CoreAssistant {now:%d.%m.%Y %H:%M}"]
+    if old is not None:
+        marks.append(f"{ROBOT} Изменено ассистентом {now:%d.%m.%Y %H:%M}")
+    rest = {k: v for k, v in cfg.items() if k not in ("alias", "description")}
+    return {"alias": f"{ROBOT} {alias}", "description": "\n".join(marks + mine), **rest}
+
+
+def automation_yaml(config: dict) -> str:
+    import yaml  # noqa: PLC0415 — only needed here
+
+    return yaml.safe_dump(config, allow_unicode=True, sort_keys=False, width=100).strip()
+
+
+def check_automation(config: dict, states: list[dict]) -> tuple[dict, list[str], list[str]]:
+    """Validate an automation written by the model. -> (config, entities used, warnings).
+
+    Raises ValueError with a message for the model. Checks: shape, every entity exists,
+    no forbidden or templated services. Home Assistant validates the rest on save."""
+    if not isinstance(config, dict):
+        raise ValueError("config — объект автоматизации")
+    cfg = dict(config)
+    for old, new in (("trigger", "triggers"), ("condition", "conditions"),
+                     ("action", "actions")):
+        if old in cfg and new not in cfg:
+            cfg[new] = cfg.pop(old)
+    for key in ("triggers", "conditions", "actions"):
+        if isinstance(cfg.get(key), dict):
+            cfg[key] = [cfg[key]]
+    alias = str(cfg.get("alias") or "").strip()
+    if not alias or len(alias) > 100:
+        raise ValueError("нужно понятное название alias (до 100 символов)")
+    if not cfg.get("triggers") or not isinstance(cfg["triggers"], list):
+        raise ValueError("нужен хотя бы один триггер (triggers)")
+    if not cfg.get("actions") or not isinstance(cfg["actions"], list):
+        raise ValueError("нужно хотя бы одно действие (actions)")
+    if not isinstance(cfg.get("conditions", []), list):
+        raise ValueError("conditions — список")
+    mode = cfg.get("mode", "single")
+    if mode not in AUTOMATION_MODES:
+        raise ValueError(f"mode — одно из: {', '.join(sorted(AUTOMATION_MODES))}")
+    allowed = {"alias", "description", "triggers", "conditions", "actions", "mode", "max",
+               "max_exceeded", "variables", "trigger_variables"}
+    extra = sorted(set(cfg) - allowed - {"id"})
+    if extra:
+        raise ValueError(f"лишние поля: {', '.join(extra)}")
+    cfg.pop("id", None)
+    cfg = {"alias": alias, **{k: v for k, v in cfg.items() if k != "alias"}}
+    if len(json.dumps(cfg, ensure_ascii=False)) > MAX_AUTOMATION_JSON:
+        raise ValueError("автоматизация слишком большая — разбей на несколько")
+
+    by_id = {s["entity_id"]: s for s in states}
+    used: dict[str, None] = {}
+    services: dict[str, None] = {}
+
+    def entities(value) -> list[str]:
+        items = value if isinstance(value, list) else str(value).split(",")
+        return [str(i).strip() for i in items if str(i).strip()]
+
+    def walk(node) -> None:
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+            return
+        if not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            if k in ("action", "service") and isinstance(v, str):
+                if "{{" in v or "{%" in v:
+                    raise ValueError("служба не может задаваться шаблоном — укажи её явно")
+                if _SERVICE.match(v.strip()):
+                    services[v.strip()] = None
+            elif k == "entity_id" and isinstance(v, str | list):
+                for e in entities(v):
+                    if "{{" in e or "{%" in e:
+                        continue  # templated target: resolved by Home Assistant at run time
+                    if not _ENTITY.match(e) or e not in by_id:
+                        raise ValueError(f"нет устройства {e} — найди id через ha__devices")
+                    used[e] = None
+            walk(v)
+
+    walk(cfg)
+    warnings = []
+    for svc in services:
+        domain = svc.split(".", 1)[0]
+        if domain in FORBIDDEN_DOMAINS:
+            raise ValueError(f"службы «{domain}» ассистенту недоступны")
+    for svc in services:
+        domain = svc.split(".", 1)[0]
+        entry = [e for e in used if e.startswith("cover.") and (by_id[e].get("attributes") or {})
+                 .get("device_class") in ENTRY_COVER_CLASSES]
+        if domain in UNATTENDED_DOMAINS or (domain == "cover" and entry):
+            warnings.append(f"⚠ {svc} будет выполняться само, без вашего подтверждения")
+    names = [f"{e} — {_clean((by_id[e].get('attributes') or {}).get('friendly_name') or e)}"
+             for e in used]
+    return cfg, names, warnings
 
 # Domains whose state is always one of a known small set (or a zone name for people).
 ENUM_DOMAINS = {
@@ -382,3 +501,107 @@ class HomeAssistant:
         res = await self._request("POST", f"/api/services/{domain}/{service}", json=body)
         self._states = None  # changed: re-read next time
         return res if isinstance(res, list) else (res or {}).get("changed_states", [])
+
+    # ---------- a short overview (Telegram /home) ----------
+
+    async def summary(self) -> tuple[str, list[str]]:
+        """-> (text, ids of lights that are on). Plain code over states, no model."""
+        states, areas = await self.states(fresh=True), await self.areas()
+
+        def name(st: dict) -> str:
+            return _clean((st.get("attributes") or {}).get("friendly_name") or st["entity_id"],
+                          40)
+
+        def cls(st: dict) -> str:
+            return (st.get("attributes") or {}).get("device_class") or ""
+
+        climate: dict[str, dict[str, str]] = {}
+        lights, opened, unlocked, occupied, people = [], [], [], set(), []
+        for st in states:
+            eid, value = st["entity_id"], str(st.get("state"))
+            domain, area = eid.split(".", 1)[0], areas.get(eid, "")
+            if value in ("unavailable", "unknown"):
+                continue
+            if domain == "sensor" and area and _NUM.match(value) and cls(st) in (
+                    "temperature", "humidity"):
+                unit = (st.get("attributes") or {}).get("unit_of_measurement") or ""
+                climate.setdefault(area, {}).setdefault(cls(st), f"{value} {unit}".strip())
+            elif domain == "light" and value == "on":
+                lights.append(st)
+            elif domain == "binary_sensor" and value == "on" and cls(st) in (
+                    "door", "window", "garage_door", "opening"):
+                opened.append(name(st))
+            elif domain == "cover" and value == "open" and cls(st) in ENTRY_COVER_CLASSES:
+                opened.append(name(st))
+            elif domain == "lock" and value == "unlocked":
+                unlocked.append(name(st))
+            elif domain == "binary_sensor" and value == "on" and area and cls(st) in (
+                    "occupancy", "presence"):
+                occupied.add(area)
+            elif domain == "person":
+                people.append(f"{name(st)} — {STATE_RU.get(value, _clean(value, 30))}")
+        lines = [f"🏠 {self.info.get('location_name') or 'Дом'}"]
+        for area in sorted(climate):
+            c = climate[area]
+            lines.append(f"• {area}: " + ", ".join(x for x in (c.get("temperature"),
+                                                               c.get("humidity")) if x))
+        if people:
+            lines.append("👤 " + "; ".join(people))
+        if occupied:
+            lines.append("🟢 Есть движение/присутствие: " + ", ".join(sorted(occupied)))
+        if lights:
+            shown = ", ".join(name(s) for s in lights[:12])
+            more = f" и ещё {len(lights) - 12}" if len(lights) > 12 else ""
+            lines.append(f"💡 Горит ({len(lights)}): {shown}{more}")
+        else:
+            lines.append("💡 Свет везде выключен")
+        if opened:
+            lines.append("🚪 Открыто: " + ", ".join(opened[:12]))
+        if unlocked:
+            lines.append("🔓 Не заперто: " + ", ".join(unlocked))
+        return "\n".join(lines), [s["entity_id"] for s in lights]
+
+    # ---------- automations (the UI editor's config API; needs an admin token) ----------
+
+    async def automations(self) -> list[dict]:
+        return [s for s in await self.states(fresh=True)
+                if s.get("entity_id", "").startswith("automation.")]
+
+    @staticmethod
+    def new_automation_id() -> str:
+        return OWN_PREFIX + secrets.token_hex(6)
+
+    def _config_path(self, automation_id: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", automation_id or ""):
+            raise HAError("некорректный id автоматизации")
+        return f"/api/config/automation/config/{automation_id}"
+
+    async def automation_config(self, automation_id: str) -> dict:
+        try:
+            return await self._request("GET", self._config_path(automation_id))
+        except HAError as e:
+            if " 404" in str(e) or "not found" in str(e).lower():
+                raise HAError("такой автоматизации нет (или она задана в YAML вручную, а "
+                              "не через редактор)") from e
+            raise
+
+    async def save_automation(self, automation_id: str, config: dict) -> dict | None:
+        """Create or replace; Home Assistant reloads automations itself. -> its state."""
+        try:
+            await self._request("POST", self._config_path(automation_id),
+                                json={"id": automation_id, **config})
+        except HAError as e:
+            if " 403" in str(e) or " 401" in str(e):
+                raise HAError("Home Assistant не дал сохранить автоматизацию: токен должен "
+                              "быть от пользователя-администратора") from e
+            raise
+        for _ in range(6):  # the reload takes a moment
+            for st in await self.automations():
+                if (st.get("attributes") or {}).get("id") == automation_id:
+                    return st
+            await asyncio.sleep(0.5)
+        return None
+
+    async def delete_automation(self, automation_id: str) -> None:
+        await self._request("DELETE", self._config_path(automation_id))
+        self._states = None
